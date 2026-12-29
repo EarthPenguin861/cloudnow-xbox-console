@@ -64,6 +64,7 @@ final nonisolated class XboxProductionRuntimeContext: XboxLocalCredentialLifecyc
     private struct RuntimeGraph: Sendable {
         let credentialVault: XboxLiveCredentialVault
         let gsSessionProvider: XboxCloudGSSessionProvider
+        let homeSessionProvider: XboxCloudGSSessionProvider
         let contentAccessStore: XboxContentAccessStore
         let installationIdentity: XboxCloudInstallationIdentityStore
         let transport: any HTTPTransport
@@ -77,6 +78,7 @@ final nonisolated class XboxProductionRuntimeContext: XboxLocalCredentialLifecyc
 
     private let authorizationConfiguration: XboxLiveAuthorizationConfiguration
     private let offeringConfiguration: XboxCloudOfferingServiceConfiguration
+    private let remotePlayConfiguration: XboxCloudOfferingServiceConfiguration?
     private let makeTransport: @Sendable () -> any HTTPTransport
     private let makeInstallationIdentity: @Sendable () -> XboxCloudInstallationIdentityStore
     private let runtimeGraph = Mutex<RuntimeGraph?>(nil)
@@ -85,6 +87,7 @@ final nonisolated class XboxProductionRuntimeContext: XboxLocalCredentialLifecyc
     init(
         authorizationConfiguration: XboxLiveAuthorizationConfiguration,
         offeringConfiguration: XboxCloudOfferingServiceConfiguration,
+        remotePlayConfiguration: XboxCloudOfferingServiceConfiguration? = nil,
         makeTransport: @escaping @Sendable () -> any HTTPTransport = {
             URLSessionHTTPTransport(configuration: .ephemeral)
         },
@@ -94,6 +97,7 @@ final nonisolated class XboxProductionRuntimeContext: XboxLocalCredentialLifecyc
     ) {
         self.authorizationConfiguration = authorizationConfiguration
         self.offeringConfiguration = offeringConfiguration
+        self.remotePlayConfiguration = remotePlayConfiguration
         self.makeTransport = makeTransport
         self.makeInstallationIdentity = makeInstallationIdentity
     }
@@ -104,14 +108,16 @@ final nonisolated class XboxProductionRuntimeContext: XboxLocalCredentialLifecyc
             authorizationConfiguration: XboxLiveAuthorizationConfiguration
                 .microsoftProduction(profile: profile),
             offeringConfiguration: XboxCloudOfferingServiceConfiguration
-                .microsoftProduction(profile: profile)
+                .microsoftProduction(profile: profile),
+            remotePlayConfiguration: XboxCloudOfferingServiceConfiguration
+                .microsoftRemotePlay(profile: profile)
         )
     }
 
     /// Public Microsoft sign-in remains available without resolving the Xbox
     /// graph. Every factory captures this context instead of its dependencies.
     var environment: XboxCloudEnvironment {
-        XboxCloudEnvironment(
+        var environment = XboxCloudEnvironment(
             authentication: XboxCloudEnvironment.productionMicrosoftAuthentication,
             makeAccountAuthorizationClient: { [self] in
                 makeAccountAuthorizationClient()
@@ -152,6 +158,17 @@ final nonisolated class XboxProductionRuntimeContext: XboxLocalCredentialLifecyc
                 }
             )
         )
+        if remotePlayConfiguration != nil {
+            environment.service?.remotePlay = XboxRemotePlayEnvironment(
+                makeService: { [self] in
+                    makeRemotePlayService()
+                },
+                makeStreamController: { [self] transferToken in
+                    makeConsoleStreamController(transferToken: transferToken)
+                }
+            )
+        }
+        return environment
     }
 
     /// A full credential clear also drops any controller retained across a
@@ -183,7 +200,9 @@ final nonisolated class XboxProductionRuntimeContext: XboxLocalCredentialLifecyc
         async let clearSessions: Void = detachedGraph.gsSessionProvider
             .clearLocalCredentials()
         async let clearContentAccess: Void = detachedGraph.contentAccessStore.clear()
-        _ = await (clearVault, clearSessions, clearContentAccess)
+        async let clearHomeSessions: Void = detachedGraph.homeSessionProvider
+            .clearLocalCredentials()
+        _ = await (clearVault, clearSessions, clearContentAccess, clearHomeSessions)
     }
 
     private func makeAccountAuthorizationClient() -> any XboxCloudAccountAuthorizationClient {
@@ -197,7 +216,9 @@ final nonisolated class XboxProductionRuntimeContext: XboxLocalCredentialLifecyc
                 tokenClient: tokenClient,
                 credentialVault: graph.credentialVault,
                 relyingParties: [.cloudGaming],
-                optionalRelyingParties: [.contentAccess]
+                optionalRelyingParties: remotePlayConfiguration == nil
+                    ? [.contentAccess]
+                    : [.contentAccess, .xboxLive]
             )
         } catch {
             preconditionFailure(
@@ -258,6 +279,62 @@ final nonisolated class XboxProductionRuntimeContext: XboxLocalCredentialLifecyc
         )
     }
 
+    private func makeRemotePlayService() -> any XboxRemotePlayServing {
+        let graph = resolvedGraph()
+        return XboxRemotePlayService(
+            sessionProvider: graph.homeSessionProvider,
+            credentialProvider: graph.credentialVault,
+            transport: graph.transport
+        )
+    }
+
+    /// A console answers within seconds or not at all, so allocation is bounded
+    /// far below the cloud queue limit.
+    @MainActor
+    private func makeConsoleStreamController(
+        transferToken: @escaping @Sendable () async throws -> String
+    ) -> XboxCloudStreamController {
+        let graph = resolvedGraph()
+        let transport = graph.transport
+        let installationIdentity = graph.installationIdentity
+        return XboxCloudStreamController(
+            sessionProvider: graph.homeSessionProvider,
+            transferToken: transferToken,
+            deviceInformationProvider: {
+                let display = Self.currentDisplayMetadata
+                return .cloudNowTV(
+                    sdkInstallID: installationIdentity.loadOrCreateSDKInstallID(),
+                    displayWidthInPixels: display.logicalWidthInPixels,
+                    displayHeightInPixels: display.logicalHeightInPixels,
+                    pixelDensity: display.pixelDensity
+                )
+            },
+            makeSessionLifecycle: { access in
+                let policy = try? XboxCloudSessionPollingPolicy(
+                    queueInterval: 2,
+                    provisioningInterval: 1,
+                    maximumRetryAfter: 10,
+                    maximumElapsedTime: 90,
+                    maximumStateRequests: 90
+                )
+                return XboxCloudSessionLifecycleClient(
+                    api: XboxCloudSessionAPI(
+                        access: access,
+                        transport: transport,
+                        pollingPolicy: policy ?? .standard
+                    )
+                )
+            },
+            makeRuntime: { settings in
+                Self.makeNativeStreamRuntime(
+                    settings: settings,
+                    transport: transport,
+                    claimsGuideButton: true
+                )
+            }
+        )
+    }
+
     @MainActor
     private func retainedController(
         for account: XboxCloudAuthorizedAccount
@@ -307,7 +384,8 @@ final nonisolated class XboxProductionRuntimeContext: XboxLocalCredentialLifecyc
     @MainActor
     static func makeNativeStreamRuntime(
         settings: XboxCloudStreamSettings,
-        transport: any HTTPTransport
+        transport: any HTTPTransport,
+        claimsGuideButton: Bool = false
     ) -> XboxCloudNativeStreamRuntime {
         let settings = settings.normalizedForClient
         let display = currentDisplayMetadata
@@ -322,6 +400,7 @@ final nonisolated class XboxProductionRuntimeContext: XboxLocalCredentialLifecyc
                 rumbleEnabled: settings.rumbleEnabled,
                 rumbleIntensity: Float(settings.rumbleIntensity),
                 preferredResolution: settings.displayResolution,
+                claimsGuideButton: claimsGuideButton,
                 preferredDisplayWidth: display.widthInPixels,
                 preferredDisplayHeight: display.heightInPixels,
                 pixelDensity: display.pixelDensity,
@@ -372,6 +451,11 @@ final nonisolated class XboxProductionRuntimeContext: XboxLocalCredentialLifecyc
                 gsSessionProvider: XboxCloudGSSessionProvider(
                     credentialProvider: credentialVault,
                     configuration: offeringConfiguration,
+                    transport: transport
+                ),
+                homeSessionProvider: XboxCloudGSSessionProvider(
+                    credentialProvider: credentialVault,
+                    configuration: remotePlayConfiguration ?? offeringConfiguration,
                     transport: transport
                 ),
                 contentAccessStore: contentAccessStore,

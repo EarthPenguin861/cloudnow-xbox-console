@@ -600,6 +600,8 @@ nonisolated struct XboxCloudServiceConfiguration: Sendable {
     let resolveNetworkTestTarget: @Sendable (
         XboxCloudAuthorizedAccount
     ) async throws -> CloudNetworkTestTarget
+    /// Remote Play to the user's own console. `nil` hides "My Consoles".
+    var remotePlay: XboxRemotePlayEnvironment?
 
     init(
         makeCatalogClient: @escaping @Sendable () -> any XboxCatalogClient,
@@ -629,6 +631,13 @@ nonisolated struct XboxCloudServiceConfiguration: Sendable {
         self.resolveContentAccessOfferingID = resolveContentAccessOfferingID
         self.resolveNetworkTestTarget = resolveNetworkTestTarget
     }
+}
+
+nonisolated struct XboxRemotePlayEnvironment: Sendable {
+    let makeService: @Sendable () -> any XboxRemotePlayServing
+    let makeStreamController: @MainActor @Sendable (
+        @escaping @Sendable () async throws -> String
+    ) -> XboxCloudStreamController
 }
 
 /// Xbox dependencies are split by readiness: public Microsoft device-code
@@ -678,7 +687,7 @@ nonisolated struct XboxCloudEnvironment: Sendable {
     let makeAccountAuthorizationClient: (@Sendable () -> any XboxCloudAccountAuthorizationClient)?
     let credentialLifecycle: (any XboxLocalCredentialLifecycle)?
     let serviceConfigurationFailure: XboxCloudServiceConfigurationFailure?
-    let service: XboxCloudServiceConfiguration?
+    var service: XboxCloudServiceConfiguration?
 
     init(
         authentication: MicrosoftDeviceCodeOAuthConfiguration?,

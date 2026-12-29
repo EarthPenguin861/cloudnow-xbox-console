@@ -201,10 +201,41 @@ nonisolated struct XboxCloudICECandidate: Codable, Equatable, Sendable {
         Self(candidate: endOfCandidatesMarker)
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case candidate
+        case sdpMid
+        case sdpMLineIndex
+        case routingPreference
+    }
+
+    /// Consoles may send the line index as a string.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        candidate = try values.decode(String.self, forKey: .candidate)
+        sdpMid = try values.decodeIfPresent(String.self, forKey: .sdpMid)
+        routingPreference = try values.decodeIfPresent(String.self, forKey: .routingPreference)
+        if let text = try? values.decode(String.self, forKey: .sdpMLineIndex) {
+            guard let index = Int(text) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .sdpMLineIndex,
+                    in: values,
+                    debugDescription: "Invalid candidate line index"
+                )
+            }
+            sdpMLineIndex = index
+        } else {
+            sdpMLineIndex = try values.decodeIfPresent(Int.self, forKey: .sdpMLineIndex)
+        }
+    }
+
     /// Native WebRTC has no browser-style empty-candidate API. A nil value means
     /// the completed REST batch already supplied the end-of-candidates signal.
     var rtcCandidateSDP: String? {
-        candidate == Self.endOfCandidatesMarker ? nil : candidate
+        let lowercased = candidate.lowercased()
+        if lowercased.hasSuffix("end-of-candidates") { return nil }
+        // Consoles can list UDP lines carrying a TCP type, which WebRTC rejects.
+        if lowercased.contains(" udp "), lowercased.contains("tcptype") { return nil }
+        return candidate
     }
 }
 

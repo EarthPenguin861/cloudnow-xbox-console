@@ -315,6 +315,27 @@ nonisolated struct XboxCloudSessionLaunchRequest: Equatable, Sendable {
     let preferredSystemUpdateGroup: String?
     let clientSessionID: String
     let settings: XboxCloudSessionLaunchSettings
+    /// Set only for Remote Play on the user's own console (xhome).
+    let consoleID: String?
+
+    init(
+        consoleID: String,
+        clientSessionID: String = UUID().uuidString,
+        settings: XboxCloudSessionLaunchSettings
+    ) throws {
+        let normalizedConsoleID = consoleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard XboxCloudSessionAccessContext.isSafeLabel(normalizedConsoleID, maximumLength: 128),
+              XboxCloudSessionAccessContext.isSafeLabel(clientSessionID, maximumLength: 128)
+        else {
+            throw XboxCloudSessionAPIError.invalidLaunchRequest("Xbox console identifier is invalid.")
+        }
+        try settings.validate()
+        titleID = ""
+        preferredSystemUpdateGroup = nil
+        self.clientSessionID = clientSessionID
+        self.settings = settings
+        self.consoleID = normalizedConsoleID
+    }
 
     init(
         titleID: String,
@@ -343,6 +364,7 @@ nonisolated struct XboxCloudSessionLaunchRequest: Equatable, Sendable {
         self.titleID = normalizedTitleID
         self.clientSessionID = normalizedClientSessionID
         self.settings = settings
+        consoleID = nil
     }
 }
 
@@ -496,6 +518,8 @@ nonisolated struct XboxCloudSessionConfiguration: Equatable, Sendable, CustomStr
     let serverDetails: XboxCloudServerDetails
     let keepAlivePulse: TimeInterval
     let clientStreamingConfigOverrides: XboxCloudJSONValue?
+    /// Console sessions offer H.264 first and drop HEVC/AV1 (no A8 decoder).
+    var requiresH264 = false
 
     var description: String {
         "XboxCloudSessionConfiguration(serverDetails: \(serverDetails), keepAlivePulse: \(keepAlivePulse), clientStreamingConfigOverrides: \(clientStreamingConfigOverrides == nil ? "nil" : "<redacted>"))"
@@ -634,6 +658,9 @@ nonisolated enum XboxCloudSessionAPIError: Error, Equatable, Sendable, Localized
 /// and the bounded polling loop. SDP, ICE, and WebRTC negotiation are separate concerns.
 actor XboxCloudSessionAPI {
     private static let requestTimeout: TimeInterval = 30
+    private static let homeSessionCreatePath = "v5/sessions/home/play"
+    private static let defaultHomeKeepAlivePulse: TimeInterval = 20
+    private static let maximumHomeKeepAlivePulse: TimeInterval = 30
     private static let transientStateRetryInterval: TimeInterval = 2
     private static let maximumResponseBytes = 2 * 1024 * 1024
     private static let hardAllocationCeiling: TimeInterval = 15 * 60
@@ -643,6 +670,7 @@ actor XboxCloudSessionAPI {
     private struct SessionRecord {
         var baseURL: URL
         var didConnect = false
+        var isHome = false
     }
 
     private let access: XboxCloudSessionAccessContext
@@ -701,10 +729,11 @@ actor XboxCloudSessionAPI {
             systemUpdateGroup: selectedSystemUpdateGroup,
             settings: CreateSessionSettingsPayload(
                 settings: launch.settings,
-                profile: profile
+                profile: profile,
+                osNameOverride: launch.consoleID == nil ? nil : launch.settings.osName
             ),
-            serverId: "",
-            fallbackRegionNames: profile.usesRegionalAllocationHints
+            serverId: launch.consoleID ?? "",
+            fallbackRegionNames: profile.usesRegionalAllocationHints && launch.consoleID == nil
                 ? access.fallbackRegionNames
                 : [],
             clientSessionId: clientSessionID
@@ -712,15 +741,17 @@ actor XboxCloudSessionAPI {
         let body = try encode(payload, operation: .create)
         let url = try endpoint(
             baseURL: access.regionBaseURL,
-            path: XboxCloudCompatibilityProfile.bundledV1
-                .cloudSessionCreatePath
+            path: launch.consoleID == nil
+                ? XboxCloudCompatibilityProfile.bundledV1.cloudSessionCreatePath
+                : Self.homeSessionCreatePath
         )
         let (data, _) = try await send(
             method: "POST",
             url: url,
             operation: .create,
             body: body,
-            includesDeviceInformation: true
+            includesDeviceInformation: true,
+            operatingSystemName: launch.consoleID == nil ? nil : launch.settings.osName
         )
         guard let response = try? JSONDecoder().decode(CreateSessionResponse.self, from: data),
               let normalizedPath = Self.normalizedSessionPath(response.sessionPath)
@@ -728,7 +759,10 @@ actor XboxCloudSessionAPI {
             throw XboxCloudSessionAPIError.invalidPayload(operation: .create)
         }
 
-        sessions[normalizedPath] = SessionRecord(baseURL: access.regionBaseURL)
+        sessions[normalizedPath] = SessionRecord(
+            baseURL: access.regionBaseURL,
+            isHome: launch.consoleID != nil
+        )
         return XboxCloudSessionHandle(sessionPath: normalizedPath)
     }
 
@@ -818,6 +852,9 @@ actor XboxCloudSessionAPI {
             suffix: "configuration"
         )
         let (data, _) = try await send(method: "GET", url: url, operation: .configuration)
+        if record.isHome {
+            return try Self.homeConfiguration(from: data)
+        }
         guard let payload = try? JSONDecoder().decode(ConfigurationResponse.self, from: data),
               payload.keepAlivePulseInSeconds.isFinite,
               payload.keepAlivePulseInSeconds > 0,
@@ -949,10 +986,43 @@ actor XboxCloudSessionAPI {
         }
         let url = try endpoint(baseURL: record.baseURL, sessionPath: handle.sessionPath, suffix: "keepalive")
         let (data, _) = try await send(method: "POST", url: url, operation: .keepAlive)
+        if record.isHome, data.isEmpty {
+            return XboxCloudKeepAliveReceipt(response: .null)
+        }
         guard let response = try? JSONDecoder().decode(XboxCloudJSONValue.self, from: data) else {
             throw XboxCloudSessionAPIError.invalidPayload(operation: .keepAlive)
         }
         return XboxCloudKeepAliveReceipt(response: response)
+    }
+
+    /// A console's address details are not used by the client (media addresses
+    /// arrive through the ICE exchange), so only the pulse and STUN list are read.
+    private nonisolated static func homeConfiguration(
+        from data: Data
+    ) throws -> XboxCloudSessionConfiguration {
+        guard let payload = try? JSONDecoder().decode(HomeConfigurationResponse.self, from: data) else {
+            throw XboxCloudSessionAPIError.invalidPayload(operation: .configuration)
+        }
+        let pulse = payload.keepAlivePulseInSeconds ?? defaultHomeKeepAlivePulse
+        guard pulse.isFinite, pulse > 0, pulse <= 3600 else {
+            throw XboxCloudSessionAPIError.invalidPayload(operation: .configuration)
+        }
+        let stunAddresses = (payload.serverDetails?.stunServerAddresses ?? [])
+            .filter { XboxCloudSessionAccessContext.isSafeLabel($0, maximumLength: 512) }
+        return XboxCloudSessionConfiguration(
+            serverDetails: XboxCloudServerDetails(
+                ipV4Address: nil,
+                ipV4Port: nil,
+                ipV6Address: nil,
+                ipV6Port: nil,
+                srtp: nil,
+                uriPathAndQuery: nil,
+                stunServerAddresses: Array(stunAddresses.prefix(32))
+            ),
+            keepAlivePulse: min(pulse, maximumHomeKeepAlivePulse),
+            clientStreamingConfigOverrides: nil,
+            requiresH264: true
+        )
     }
 
     func delete(_ handle: XboxCloudSessionHandle) async throws {
@@ -1078,6 +1148,7 @@ actor XboxCloudSessionAPI {
         operation: XboxCloudSessionAPIOperation,
         body: Data? = nil,
         includesDeviceInformation: Bool = false,
+        operatingSystemName: String? = nil,
         timeoutInterval: TimeInterval = XboxCloudSessionAPI.requestTimeout
     ) async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
@@ -1101,7 +1172,10 @@ actor XboxCloudSessionAPI {
         }
         request.httpBody = body
         if includesDeviceInformation {
-            try request.setValue(encodedDeviceInformation(), forHTTPHeaderField: "X-MS-Device-Info")
+            try request.setValue(
+                encodedDeviceInformation(operatingSystemName: operatingSystemName),
+                forHTTPHeaderField: "X-MS-Device-Info"
+            )
         }
 
         let data: Data
@@ -1154,7 +1228,7 @@ actor XboxCloudSessionAPI {
         }
     }
 
-    private func encodedDeviceInformation() throws -> String {
+    private func encodedDeviceInformation(operatingSystemName: String?) throws -> String {
         let info = access.deviceInformation.applying(access.compatibilityProfile)
         let payload = DeviceInformationHeader(
             appInfo: .init(
@@ -1186,7 +1260,7 @@ actor XboxCloudSessionAPI {
                     sdkType: info.sdkType
                 ),
                 os: .init(
-                    name: info.operatingSystemName,
+                    name: operatingSystemName ?? info.operatingSystemName,
                     ver: info.operatingSystemVersion,
                     platform: info.operatingSystemPlatform
                 )
@@ -1411,6 +1485,7 @@ private nonisolated struct CreateSessionSettingsPayload: Encodable {
 
     let settings: XboxCloudSessionLaunchSettings
     let profile: XboxCloudSessionCompatibilityProfile
+    var osNameOverride: String?
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
@@ -1433,7 +1508,7 @@ private nonisolated struct CreateSessionSettingsPayload: Encodable {
             forKey: .timezoneOffsetMinutes
         )
         try container.encode(profile.launchSDKType, forKey: .sdkType)
-        try container.encode(profile.launchOSName, forKey: .osName)
+        try container.encode(osNameOverride ?? profile.launchOSName, forKey: .osName)
     }
 }
 
@@ -1461,6 +1536,15 @@ private nonisolated struct ConfigurationResponse: Decodable {
     let serverDetails: XboxCloudServerDetails
     let keepAlivePulseInSeconds: TimeInterval
     let clientStreamingConfigOverrides: XboxCloudJSONValue?
+}
+
+private nonisolated struct HomeConfigurationResponse: Decodable {
+    struct ServerDetails: Decodable {
+        let stunServerAddresses: [String]?
+    }
+
+    let keepAlivePulseInSeconds: TimeInterval?
+    let serverDetails: ServerDetails?
 }
 
 private nonisolated struct ServiceErrorResponse: Decodable {

@@ -109,6 +109,18 @@ nonisolated struct XboxCloudStreamControllerPolicy: Equatable, Sendable {
     }
 }
 
+/// What a stream controller launches: a cloud title or the user's own console.
+nonisolated enum XboxCloudStreamTarget: Equatable, Sendable {
+    case title(String)
+    case console(id: String)
+
+    var identifier: String {
+        switch self {
+        case let .title(id), let .console(id): id
+        }
+    }
+}
+
 private nonisolated enum XboxCloudReconnectRecoveryResult: Sendable {
     case recovered
     case failed(XboxCloudStreamControllerError)
@@ -151,6 +163,8 @@ final class XboxCloudStreamController {
     private(set) var streamingStartedAt: Date?
     private(set) var serverLocation = ""
     private(set) var menuPressCount = 0
+    /// Set when a console launch or stream fails, for a readable message.
+    private(set) var consoleFailure: XboxConsoleFailure?
     private(set) var microphoneEnabledForConnection = false
     private(set) var diagnosticsEnabled = false
     private(set) var rtcEventLogActive = false
@@ -228,6 +242,7 @@ final class XboxCloudStreamController {
     @ObservationIgnored private let now: @Sendable () -> Date
 
     @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private var activeTargetIsConsole = false
     @ObservationIgnored private var launchTask: Task<Void, Error>?
     @ObservationIgnored private var launchTaskGeneration: UInt64?
     @ObservationIgnored private var keepAliveTask: Task<Void, Never>?
@@ -346,6 +361,28 @@ final class XboxCloudStreamController {
         settings: XboxCloudStreamSettings,
         onSessionCreated: (@MainActor @Sendable (String) throws -> Void)? = nil
     ) async throws {
+        try await start(
+            target: .title(gameID),
+            account: account,
+            locale: locale,
+            settings: settings,
+            onSessionCreated: onSessionCreated
+        )
+    }
+
+    func start(
+        target: XboxCloudStreamTarget,
+        account: XboxCloudAuthorizedAccount,
+        locale: String,
+        settings: XboxCloudStreamSettings,
+        onSessionCreated: (@MainActor @Sendable (String) throws -> Void)? = nil
+    ) async throws {
+        consoleFailure = nil
+        if case .console = target {
+            activeTargetIsConsole = true
+        } else {
+            activeTargetIsConsole = false
+        }
         guard await stop() else {
             let error = XboxCloudStreamControllerError.sessionDeletionUnconfirmed
             state = .failed(message: error.localizedDescription)
@@ -357,7 +394,7 @@ final class XboxCloudStreamController {
         let deviceInformation = deviceInformationProvider()
         generation &+= 1
         let operationGeneration = generation
-        activeGameID = gameID
+        activeGameID = target.identifier
         menuPressCount = 0
         resetStatistics(settings: settings)
         state = .requestingAccess
@@ -365,7 +402,7 @@ final class XboxCloudStreamController {
         let task = Task { @MainActor [weak self] in
             guard let self else { throw CancellationError() }
             try await performStart(
-                gameID: gameID,
+                target: target,
                 account: account,
                 locale: locale,
                 settings: settings,
@@ -589,8 +626,14 @@ final class XboxCloudStreamController {
         await stop()
     }
 
+    /// Presses the Xbox (Guide) button, which tvOS may keep for itself.
+    func tapGuideButton() {
+        guard state == .streaming else { return }
+        activeOperation?.runtime?.tapGuideButton()
+    }
+
     private func performStart(
-        gameID: String,
+        target: XboxCloudStreamTarget,
         account: XboxCloudAuthorizedAccount,
         locale: String,
         settings: XboxCloudStreamSettings,
@@ -615,12 +658,15 @@ final class XboxCloudStreamController {
                 highContrast: settings.highContrast ? 1 : 0,
                 locale: locale,
                 timezoneOffsetMinutes: timezoneOffsetMinutes(),
+                osName: Self.launchOSName(for: target, settings: settings),
                 enableOptionalDataCollection: false
             )
-            let launchRequest = try XboxCloudSessionLaunchRequest(
-                titleID: gameID,
-                settings: launchSettings
-            )
+            let launchRequest: XboxCloudSessionLaunchRequest = switch target {
+            case let .title(titleID):
+                try XboxCloudSessionLaunchRequest(titleID: titleID, settings: launchSettings)
+            case let .console(consoleID):
+                try XboxCloudSessionLaunchRequest(consoleID: consoleID, settings: launchSettings)
+            }
             state = .allocating
             let token = try await lifecycle.createSession(launchRequest)
             do {
@@ -716,6 +762,9 @@ final class XboxCloudStreamController {
                 throw CancellationError()
             }
             let safeError = Self.sanitizedControllerError(error)
+            if case .console = target {
+                consoleFailure = XboxConsoleFailure.classify(error)
+            }
             let operation = detachActiveResources()
             if let operation {
                 _ = await deleteAndRetainIfNeeded(operation)
@@ -725,6 +774,19 @@ final class XboxCloudStreamController {
             }
             state = .failed(message: safeError.localizedDescription)
             throw safeError
+        }
+    }
+
+    /// A console picks its stream resolution from the operating system the
+    /// client reports: `windows` gets 1080p and `android` gets 720p.
+    nonisolated static func launchOSName(
+        for target: XboxCloudStreamTarget,
+        settings: XboxCloudStreamSettings
+    ) -> String {
+        guard case .console = target else { return "tvOS" }
+        return switch settings.displayResolution {
+        case .hd, .hdHighQuality: "android"
+        default: "windows"
         }
     }
 
@@ -1214,6 +1276,9 @@ final class XboxCloudStreamController {
             _ = await deleteAndRetainIfNeeded(operation)
         }
         guard generation == failureGeneration else { return }
+        if activeTargetIsConsole {
+            consoleFailure = .connection
+        }
         state = .failed(message: error.localizedDescription)
     }
 

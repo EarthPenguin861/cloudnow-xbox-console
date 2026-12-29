@@ -558,6 +558,10 @@ nonisolated struct XboxCloudOfferingServiceConfiguration: Equatable, Sendable {
     static let defaultPreferredOfferingIDs = compatibilityProfile.preferredOfferingIDs
 
     let serviceBaseURL: URL
+    /// Offering tried first at login.
+    var primaryOfferingID = Self.defaultConsumerOfferingID
+    /// Remote Play has a single offering and never falls back to a cloud one.
+    var fallsBackToEntitledOfferings = true
     let preferredOfferingIDs: [String]
     let usesAzureTrafficManagerWhenEligible: Bool
     private let azureTrafficManagerOfferingIDs: Set<String>
@@ -610,6 +614,16 @@ nonisolated struct XboxCloudOfferingServiceConfiguration: Equatable, Sendable {
             preferredOfferingIDs: profile.preferredOfferingIDs,
             azureTrafficManagerOfferingIDs: profile.azureTrafficManagerOfferingIDs
         )
+    }
+
+    /// Login for Remote Play on the user's own console. It needs no subscription.
+    static func microsoftRemotePlay(
+        profile: XboxCloudCompatibilityProfile = .bundledV1
+    ) throws -> Self {
+        var configuration = try microsoftProduction(profile: profile)
+        configuration.primaryOfferingID = "xhome"
+        configuration.fallsBackToEntitledOfferings = false
+        return configuration
     }
 
     func selectOffering(
@@ -947,7 +961,10 @@ private nonisolated struct XboxCloudOfferingService: Sendable {
             throw XboxCloudOfferingServiceError.accountUnavailable
         }
 
-        let defaultOfferingID = XboxCloudOfferingServiceConfiguration.defaultConsumerOfferingID
+        let defaultOfferingID = configuration.primaryOfferingID
+        guard configuration.fallsBackToEntitledOfferings else {
+            return try await login(with: credential.token, offeringID: defaultOfferingID)
+        }
         do {
             return try await login(
                 with: credential.token,

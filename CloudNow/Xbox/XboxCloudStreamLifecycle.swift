@@ -190,12 +190,14 @@ protocol XboxCloudStreamRuntime: AnyObject, Sendable {
     func sendMouseReport(_ report: XboxMouseReport)
     @discardableResult func sendTextEntry(_ text: String) -> Bool
     func sendInputKeepAlive()
+    func tapGuideButton()
     func disconnect()
 }
 
 extension XboxCloudStreamRuntime {
     func sendKeyboardEvent(isPressed _: Bool, virtualKey _: UInt8) {}
     func sendMouseReport(_: XboxMouseReport) {}
+    func tapGuideButton() {}
 }
 
 /// Owns the provider-specific data-channel lifecycle around CloudNow's shared
@@ -348,6 +350,10 @@ final class XboxCloudNativeStreamRuntime: XboxCloudStreamRuntime {
     @discardableResult
     func sendTextEntry(_ text: String) -> Bool {
         inputDriver.sendTextEntry(text)
+    }
+
+    func tapGuideButton() {
+        inputDriver.tapGuideButton()
     }
 
     func sendInputKeepAlive() {

@@ -95,6 +95,44 @@ nonisolated enum XboxCloudVideoCodecPreferencePolicy {
         return remaining
     }
 
+    /// Puts H.264 (main, then baseline) first and removes HEVC and AV1 along
+    /// with their repair codecs. Returns `nil` if H.264 is not offered.
+    /// The profile ranking follows Starfold's `SDPMunger` (MIT, see
+    /// THIRD_PARTY_NOTICES.md).
+    static func h264CapabilityIndexes(
+        _ capabilities: [XboxCloudVideoCodecCapability],
+        profileLevelIDs: [String?]
+    ) -> [Int]? {
+        func normalized(_ index: Int) -> String {
+            capabilities[index].name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        func rank(_ index: Int) -> Int {
+            let profile = index < profileLevelIDs.count
+                ? profileLevelIDs[index]?.lowercased() ?? ""
+                : ""
+            return if profile.hasPrefix("4d") {
+                0
+            } else if profile.hasPrefix("42e") {
+                1
+            } else if profile.hasPrefix("420") {
+                2
+            } else {
+                3
+            }
+        }
+        let h264 = capabilities.indices.filter { normalized($0) == "h264" }
+        guard !h264.isEmpty else { return nil }
+        let excluded = Set(capabilities.indices.filter { isHEVC(normalized($0)) || normalized($0) == "av1" })
+        let excludedPayloadTypes = Set(excluded.compactMap { capabilities[$0].preferredPayloadType })
+        let ordered = h264.sorted { rank($0) == rank($1) ? $0 < $1 : rank($0) < rank($1) }
+        let rest = capabilities.indices.filter { index in
+            guard !excluded.contains(index), normalized(index) != "h264" else { return false }
+            guard let associated = capabilities[index].associatedPayloadType else { return true }
+            return !excludedPayloadTypes.contains(associated)
+        }
+        return ordered + rest
+    }
+
     private static func isHEVC(_ name: String) -> Bool {
         switch name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "h265", "hevc":
@@ -982,10 +1020,14 @@ final class XboxCloudWebRTCTransport: NSObject {
                 media: "video"
             )
         }
-        applyServiceVideoCodecOverride(
-            configuration.clientStreamingConfigOverrides,
-            to: videoTransceiver
-        )
+        if configuration.requiresH264 {
+            preferH264(on: videoTransceiver)
+        } else {
+            applyServiceVideoCodecOverride(
+                configuration.clientStreamingConfigOverrides,
+                to: videoTransceiver
+            )
+        }
         var createdChannels: [XboxCloudDataChannelKind: LKRTCDataChannel] = [:]
         for descriptor in XboxCloudDataChannelDescriptor.microsoftWebRTCChannels {
             let channelConfiguration = LKRTCDataChannelConfiguration()
@@ -1065,6 +1107,30 @@ final class XboxCloudWebRTCTransport: NSObject {
         xboxWebRTCLog.info(
             "Applied Xbox service HEVC override enabled=\(override.enableHEVC == true, privacy: .public)"
         )
+    }
+
+    private func preferH264(on transceiver: LKRTCRtpTransceiver) {
+        let capabilities = CloudRTCRuntime.peerConnectionFactory
+            .rtpReceiverCapabilities(forKind: kLKRTCMediaStreamTrackKindVideo)
+            .codecs
+        let snapshots = capabilities.map { capability in
+            XboxCloudVideoCodecCapability(
+                name: capability.name,
+                preferredPayloadType: capability.preferredPayloadType?.intValue,
+                associatedPayloadType: capability.parameters["apt"].flatMap(Int.init)
+            )
+        }
+        guard let indexes = XboxCloudVideoCodecPreferencePolicy.h264CapabilityIndexes(
+            snapshots,
+            profileLevelIDs: capabilities.map { $0.parameters["profile-level-id"] }
+        ) else {
+            return
+        }
+        do {
+            try transceiver.setCodecPreferences(indexes.map { capabilities[$0] }, error: ())
+        } catch {
+            xboxWebRTCLog.info("H.264 preference rejected by WebRTC; using Automatic")
+        }
     }
 
     private func reconcileOptionalChannels() {

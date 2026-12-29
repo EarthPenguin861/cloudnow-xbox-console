@@ -537,6 +537,26 @@ nonisolated struct XboxCloudOverlayInputSequence: Equatable, Sendable {
 }
 
 nonisolated enum XboxCloudOverlayInputPolicy {
+    static func pressingGuide(in state: XboxGamepadState) -> XboxGamepadState {
+        var buttons = state.buttons
+        var physicality = state.physicalPhysicality
+        buttons.insert(.nexus)
+        physicality.insert(.nexus)
+        return XboxGamepadState(
+            index: state.index,
+            buttons: buttons,
+            isSharePressed: state.isSharePressed,
+            leftThumbX: state.leftThumbX,
+            leftThumbY: state.leftThumbY,
+            rightThumbX: state.rightThumbX,
+            rightThumbY: state.rightThumbY,
+            leftTrigger: state.leftTrigger,
+            rightTrigger: state.rightTrigger,
+            physicalPhysicality: physicality,
+            virtualPhysicality: state.virtualPhysicality
+        )
+    }
+
     static func settingMenuPressed(
         _ isPressed: Bool,
         in state: XboxGamepadState
@@ -1164,6 +1184,7 @@ final nonisolated class XboxCloudInputWorker: @unchecked Sendable {
         XboxCloudInputStateCache.minimumSendIntervalNanoseconds
     )
     private static let overlayReplayDelay = DispatchTimeInterval.milliseconds(17)
+    private static let guideTapDuration = DispatchTimeInterval.milliseconds(120)
     private static let maximumRumbleIterations = 8
 
     private let queue = DispatchQueue(
@@ -1177,6 +1198,8 @@ final nonisolated class XboxCloudInputWorker: @unchecked Sendable {
     private let rumbleEnabled: Bool
     private let rumbleIntensity: Float
     private let preferredResolution: XboxCloudDisplayResolution
+    private let claimsGuideButton: Bool
+    private var guideTapSlot: Int?
 
     private var generation: UInt64 = 0
     private var sink: XboxCloudInputDataSink?
@@ -1246,8 +1269,10 @@ final nonisolated class XboxCloudInputWorker: @unchecked Sendable {
         rumbleEnabled: Bool,
         rumbleIntensity: Float,
         preferredResolution: XboxCloudDisplayResolution,
-        displayDimensions: XboxCloudDisplayDimensions
+        displayDimensions: XboxCloudDisplayDimensions,
+        claimsGuideButton: Bool = false
     ) {
+        self.claimsGuideButton = claimsGuideButton
         self.deadzone = deadzone
         self.rumbleEnabled = rumbleEnabled
         self.rumbleIntensity = rumbleIntensity
@@ -1406,6 +1431,28 @@ final nonisolated class XboxCloudInputWorker: @unchecked Sendable {
     /// Keeps the controller path alive alongside the REST heartbeat without
     /// manufacturing user input. V2 retransmits its newest unacknowledged
     /// snapshot; legacy invalidates every attached slot for a real-state send.
+    /// Presses and releases the Xbox button on the first attached controller.
+    func tapGuideButton(generation expectedGeneration: UInt64) {
+        queue.async { [weak self] in
+            guard let self,
+                  generation == expectedGeneration,
+                  !isPaused,
+                  guideTapSlot == nil,
+                  let slot = controllerSlots.firstIndex(where: { $0 != nil })
+            else {
+                return
+            }
+            guideTapSlot = slot
+            sendGamepadSnapshotLocked(force: true)
+            queue.asyncAfter(deadline: .now() + Self.guideTapDuration) { [weak self] in
+                guard let self else { return }
+                guideTapSlot = nil
+                guard generation == expectedGeneration else { return }
+                sendGamepadSnapshotLocked(force: true)
+            }
+        }
+    }
+
     func sendKeepAlive(generation expectedGeneration: UInt64) {
         queue.async { [weak self] in
             guard let self, generation == expectedGeneration else { return }
@@ -1439,6 +1486,7 @@ final nonisolated class XboxCloudInputWorker: @unchecked Sendable {
             }
             isPaused = paused
             if paused {
+                guideTapSlot = nil
                 resetAllOverlayGesturesLocked()
                 peripheralInput.clear()
                 releasePressedKeysLocked()
@@ -1783,6 +1831,7 @@ final nonisolated class XboxCloudInputWorker: @unchecked Sendable {
         sampledStates.removeAll(keepingCapacity: true)
         inputStateCache.reset()
         resetAllOverlayGesturesLocked()
+        guideTapSlot = nil
         sink = nil
         overlayToggleRequested = nil
         readinessChanged = nil
@@ -2180,6 +2229,9 @@ final nonisolated class XboxCloudInputWorker: @unchecked Sendable {
               )
         else {
             return nil
+        }
+        if guideTapSlot == physicalSlot {
+            return XboxCloudOverlayInputPolicy.pressingGuide(in: state)
         }
         if let remoteMenuOverride = overlayInputSequences[physicalSlot]
             .remoteMenuOverride
@@ -2852,6 +2904,7 @@ final nonisolated class XboxCloudInputWorker: @unchecked Sendable {
         _ gamepad: GCExtendedGamepad
     ) -> [ClaimedSystemGesture] {
         let elements: [GCControllerButtonInput?] = [
+            claimsGuideButton ? gamepad.buttonHome : nil,
             gamepad.buttonA,
             gamepad.buttonB,
             gamepad.buttonX,
@@ -3089,6 +3142,7 @@ final class XboxCloudInputDriver {
         rumbleEnabled: Bool = true,
         rumbleIntensity: Float = 1,
         preferredResolution: XboxCloudDisplayResolution = .automatic,
+        claimsGuideButton: Bool = false,
         preferredDisplayWidth: Int = 1920,
         preferredDisplayHeight: Int = 1080,
         pixelDensity: Double = 1,
@@ -3108,7 +3162,8 @@ final class XboxCloudInputDriver {
             rumbleEnabled: rumbleEnabled,
             rumbleIntensity: min(max(rumbleIntensity, 0), 1),
             preferredResolution: preferredResolution,
-            displayDimensions: displayDimensions
+            displayDimensions: displayDimensions,
+            claimsGuideButton: claimsGuideButton
         )
     }
 
@@ -3261,6 +3316,10 @@ final class XboxCloudInputDriver {
             transport?.readiness.isReady == true,
             generation: attachmentGeneration
         )
+    }
+
+    func tapGuideButton() {
+        worker.tapGuideButton(generation: attachmentGeneration)
     }
 
     func sendKeepAlive() {
