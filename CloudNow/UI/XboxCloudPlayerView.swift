@@ -304,6 +304,12 @@ struct XboxCloudPlayerView: View {
         }
     }
 
+    /// A console session cannot be left and resumed, so it offers no Leave.
+    private var leaveAction: (() -> Void)? {
+        guard !isConsole else { return nil }
+        return { leaveSession() }
+    }
+
     private var pauseMenu: some View {
         CloudStreamPauseMenu(
             statsMode: controller.statsMode,
@@ -313,7 +319,7 @@ struct XboxCloudPlayerView: View {
                 controller.setStatsMode(next)
                 onStatsModeChanged(next)
             },
-            onLeave: isConsole ? nil : leaveSession,
+            onLeave: leaveAction,
             onEndRequest: {
                 showExitConfirmation = true
             },
