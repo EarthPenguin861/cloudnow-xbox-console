@@ -73,7 +73,21 @@ overrides and detects the actual decoded color format, but it exposes no Xbox
 codec, HDR/Main10, or 5.1 user controls without future service and
 delivered-media proof.
 
+## Remote Play ("My Consoles")
+
+Remote Play streams the signed-in user's own console and needs no subscription.
+It logs in to the `xhome` offering, lists consoles from
+`v6/servers/home`, allocates `v5/sessions/home/play` with the console as
+`serverId`, and reuses the cloud signaling, WebRTC, input, and rumble path.
+Console status and Wake use the console-management service and are optional:
+a failure there does not block the list. Console sessions offer H.264 only,
+default to 1080p (reported system `windows`; 720p uses `android`), add no STUN
+server of their own, and are ended rather than parked when the app leaves.
+
 ## Clean-room rule
+
+This rule covers the cloud path. Remote Play is the exception: it follows
+Starfold (MIT); see `THIRD_PARTY_NOTICES.md`.
 
 The Xbox implementation is independently authored. No third-party client source,
 UI, assets, tests, fixtures, identifiers, credentials, constants, endpoint
