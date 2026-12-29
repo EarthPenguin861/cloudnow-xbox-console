@@ -18,6 +18,23 @@ nonisolated struct StatsHUDSnapshot: Equatable {
     var diagnosticsEnabled: Bool
     var rtcEventLogActive: Bool
     var qualityRequest: StatsHUDQualityRequest?
+    /// Console sessions only; `nil` keeps the usual rows and labels.
+    var console: StatsHUDConsoleDetails?
+}
+
+/// What the panel words differently for a console: the named server is only
+/// Microsoft's connection service, and the ping is to the Xbox itself.
+nonisolated struct StatsHUDConsoleDetails: Equatable {
+    let totalFramesDropped: Int
+    let totalFreezes: Int
+    let signInValidity: TimeInterval?
+
+    var signInValidityText: String? {
+        signInValidity.map { seconds in
+            let minutes = Int(seconds / 60)
+            return "\(minutes / 60) h \(minutes % 60) min"
+        }
+    }
 }
 
 /// In-game statistics HUD mirroring the official GeForce NOW overlay. Compact shows
@@ -63,7 +80,8 @@ struct StatsHUDView: View {
                     stats: snapshot.stats,
                     microphoneEnabled: snapshot.microphoneEnabled,
                     headerTitle: snapshot.headerTitle,
-                    serverLocation: snapshot.serverLocation
+                    serverLocation: snapshot.serverLocation,
+                    console: snapshot.console
                 )
             case .standard:
                 StandardStatsPanel(
@@ -76,7 +94,8 @@ struct StatsHUDView: View {
                     serverLocation: snapshot.serverLocation,
                     diagnosticsEnabled: snapshot.diagnosticsEnabled,
                     rtcEventLogActive: snapshot.rtcEventLogActive,
-                    qualityRequest: snapshot.qualityRequest
+                    qualityRequest: snapshot.qualityRequest,
+                    console: snapshot.console
                 )
             }
         }
@@ -132,19 +151,26 @@ private struct CompactStatsPanel: View {
     let microphoneEnabled: Bool
     let headerTitle: String
     let serverLocation: String
+    let console: StatsHUDConsoleDetails?
 
     var body: some View {
         StatsPanel(contentWidth: StatsHUDLayout.columnWidth) {
             StatsPanelHeader(title: headerTitle, microphoneEnabled: microphoneEnabled)
-            HeadlineMetricsView(stats: stats, contentWidth: StatsHUDLayout.columnWidth)
-            Text(serverLocation)
+            HeadlineMetricsView(
+                stats: stats,
+                contentWidth: StatsHUDLayout.columnWidth,
+                isConsole: console != nil
+            )
+            Text(console == nil ? serverLocation : "\(L10n.text("microsoft_service")): \(serverLocation)")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(StatsHUDPalette.secondaryText)
                 .monospacedDigit()
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 4)
                 .background(StatsHUDPalette.metricBackground, ignoresSafeAreaEdges: [])
-                .accessibilityLabel(L10n.text("server_location"))
+                .accessibilityLabel(
+                    L10n.text(console == nil ? "server_location" : "microsoft_service")
+                )
                 .accessibilityValue(serverLocation)
         }
     }
@@ -161,11 +187,16 @@ private struct StandardStatsPanel: View {
     let diagnosticsEnabled: Bool
     let rtcEventLogActive: Bool
     let qualityRequest: StatsHUDQualityRequest?
+    let console: StatsHUDConsoleDetails?
 
     var body: some View {
         StatsPanel(contentWidth: StatsHUDLayout.columnWidth) {
             StatsPanelHeader(title: headerTitle, microphoneEnabled: microphoneEnabled)
-            HeadlineMetricsView(stats: stats, contentWidth: StatsHUDLayout.columnWidth)
+            HeadlineMetricsView(
+                stats: stats,
+                contentWidth: StatsHUDLayout.columnWidth,
+                isConsole: console != nil
+            )
             VStack(alignment: .leading, spacing: 0) {
                 CoreStatsColumn(
                     stats: stats,
@@ -173,7 +204,8 @@ private struct StandardStatsPanel: View {
                     colorState: colorState,
                     streamingStartedAt: streamingStartedAt,
                     serverLocation: serverLocation,
-                    qualityRequest: qualityRequest
+                    qualityRequest: qualityRequest,
+                    console: console
                 )
                 .frame(width: StatsHUDLayout.columnWidth, alignment: .topLeading)
 
@@ -320,6 +352,7 @@ private struct MicrophoneActivityBar: View {
 private struct HeadlineMetricsView: View {
     let stats: StreamStats
     let contentWidth: CGFloat
+    var isConsole = false
 
     var body: some View {
         HStack(spacing: StatsHUDLayout.metricSpacing) {
@@ -340,7 +373,7 @@ private struct HeadlineMetricsView: View {
             HeadlineMetricCard(
                 value: ping,
                 unit: "(ms)",
-                label: L10n.text("hud_ping"),
+                label: L10n.text(isConsole ? "hud_ping_xbox" : "hud_ping"),
                 valueColor: stats.rttMs > 0
                     ? StatsFormat.pingColor(stats.rttMs)
                     : StatsHUDPalette.primaryText,
@@ -404,6 +437,7 @@ private struct CoreStatsColumn: View {
     let streamingStartedAt: Date?
     let serverLocation: String
     let qualityRequest: StatsHUDQualityRequest?
+    let console: StatsHUDConsoleDetails?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -418,9 +452,12 @@ private struct CoreStatsColumn: View {
                     value: L10n.text(stats.selectedNetworkPath)
                 )
                 StatsRow(
-                    label: L10n.text("server_location"),
+                    label: L10n.text(console == nil ? "server_location" : "microsoft_service"),
                     value: serverLocation
                 )
+                if let validity = console?.signInValidityText {
+                    StatsRow(label: L10n.text("sign_in_valid"), value: validity)
+                }
             }
             Divider()
                 .overlay(StatsHUDPalette.divider, ignoresSafeAreaEdges: [])
@@ -439,6 +476,12 @@ private struct CoreStatsColumn: View {
                     label: L10n.text("drops_freezes"),
                     value: "\(stats.framesDropped) / \(stats.freezeCount)"
                 )
+                if let console {
+                    StatsRow(
+                        label: L10n.text("drops_freezes_total"),
+                        value: "\(console.totalFramesDropped) / \(console.totalFreezes)"
+                    )
+                }
                 StatsRow(
                     label: L10n.text("jitter_buffer"),
                     value: "\(Int(stats.jitterBufferDelayMs)) / \(Int(stats.jitterBufferTargetDelayMs)) ms"

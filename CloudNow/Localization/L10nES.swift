@@ -2,6 +2,11 @@ import Foundation
 
 enum L10nES {
     static let strings: [String: String] = [
+        "console_idle_warning": "La Xbox indica que la sesión está inactiva. Pulsa un botón para seguir jugando.",
+        "hud_ping_xbox": "PING XBOX",
+        "microsoft_service": "Servicio de Microsoft",
+        "drops_freezes_total": "Pérdidas / bloqueos (total)",
+        "sign_in_valid": "Sesión válida durante",
         "console_wake_sign_in": "No se pudo activar la consola. Vuelve a iniciar sesión en Ajustes para usar Activar. Una consola ya encendida se puede jugar igualmente.",
         "try_anyway": "Intentar de todos modos",
         "my_consoles": "Mis consolas",

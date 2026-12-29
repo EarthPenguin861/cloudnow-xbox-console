@@ -5,6 +5,9 @@ import Foundation
 nonisolated struct XboxCloudRTCStatsSnapshot: Equatable {
     var stream = StreamStats()
     var audio = AudioStats()
+    /// Totals since this connection started, not only the last interval.
+    var totalFramesDropped = 0
+    var totalFreezes = 0
 }
 
 nonisolated struct XboxCloudRTCVideoSample: Equatable, Sendable {
@@ -93,6 +96,8 @@ nonisolated struct XboxCloudRTCStatsAccumulator {
     }
 
     mutating func apply(video sample: XboxCloudRTCVideoSample) {
+        snapshot.totalFramesDropped = xboxBoundedNonnegativeInt(sample.framesDropped)
+        snapshot.totalFreezes = xboxBoundedNonnegativeInt(sample.freezeCount)
         var stats = snapshot.stream
         stats.fps = sample.framesPerSecond
         stats.resolutionWidth = xboxBoundedNonnegativeInt(sample.frameWidth)

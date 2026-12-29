@@ -185,6 +185,9 @@ protocol XboxCloudStreamRuntime: AnyObject, Sendable {
     func setMenuToggleHandler(
         _ handler: (@MainActor @Sendable () -> Void)?
     )
+    func setIdleWarningHandler(
+        _ handler: (@MainActor @Sendable () -> Void)?
+    )
     func setInputPaused(_ isPaused: Bool)
     func sendKeyboardEvent(isPressed: Bool, virtualKey: UInt8)
     func sendMouseReport(_ report: XboxMouseReport)
@@ -198,6 +201,7 @@ extension XboxCloudStreamRuntime {
     func sendKeyboardEvent(isPressed _: Bool, virtualKey _: UInt8) {}
     func sendMouseReport(_: XboxMouseReport) {}
     func tapGuideButton() {}
+    func setIdleWarningHandler(_: (@MainActor @Sendable () -> Void)?) {}
 }
 
 /// Owns the provider-specific data-channel lifecycle around CloudNow's shared
@@ -330,6 +334,12 @@ final class XboxCloudNativeStreamRuntime: XboxCloudStreamRuntime {
         _ handler: (@MainActor @Sendable () -> Void)?
     ) {
         inputDriver.menuToggleHandler = handler
+    }
+
+    func setIdleWarningHandler(
+        _ handler: (@MainActor @Sendable () -> Void)?
+    ) {
+        inputDriver.idleWarningHandler = handler
     }
 
     func setInputPaused(_ isPaused: Bool) {

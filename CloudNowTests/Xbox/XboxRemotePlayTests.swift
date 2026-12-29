@@ -1,5 +1,6 @@
 @testable import CloudNow
 import Foundation
+import LiveKitWebRTC
 import Testing
 
 @Suite("Xbox Remote Play")
@@ -242,6 +243,99 @@ struct XboxRemotePlayTests {
         )
 
         #expect(indexes == [3, 2, 4])
+    }
+
+    @Test("High profile leads Constrained Baseline")
+    func highProfilePreference() {
+        let capabilities = [
+            XboxCloudVideoCodecCapability(name: "H264", preferredPayloadType: 100),
+            XboxCloudVideoCodecCapability(name: "H264", preferredPayloadType: 102),
+            XboxCloudVideoCodecCapability(name: "H264", preferredPayloadType: 104),
+        ]
+
+        let indexes = XboxCloudVideoCodecPreferencePolicy.h264CapabilityIndexes(
+            capabilities,
+            profileLevelIDs: ["42e01f", "4d001f", "640c1f"]
+        )
+
+        #expect(indexes == [2, 1, 0])
+    }
+
+    @Test("Console connections use the home-network settings")
+    func consolePeerSettings() {
+        let configuration = LKRTCConfiguration()
+
+        XboxCloudWebRTCTransport.applyConsoleSettings(to: configuration)
+
+        #expect(configuration.disableLinkLocalNetworks)
+        #expect(configuration.tcpCandidatePolicy == .disabled)
+        #expect(configuration.enableDscp)
+        #expect(configuration.audioJitterBufferFastAccelerate)
+    }
+
+    @Test("Candidate waiting ends early only with a home-network address")
+    func consoleCandidateWait() {
+        let home = "candidate:1 1 udp 1 192.168.1.20 5000 typ host generation 0"
+        let reflexive = "candidate:2 1 udp 1 192.0.2.9 5000 typ srflx raddr 0.0.0.0 rport 0"
+        func settled(_ candidates: [String], stun: Bool, quiet: Int, elapsed: Int) -> Bool {
+            XboxConsoleICEPolicy.isSettled(
+                candidates: candidates,
+                expectsReflexive: stun,
+                quiet: .milliseconds(quiet),
+                elapsed: .milliseconds(elapsed)
+            )
+        }
+
+        #expect(!settled([home], stun: false, quiet: 200, elapsed: 500))
+        #expect(settled([home], stun: false, quiet: 300, elapsed: 500))
+        #expect(!settled([home], stun: true, quiet: 300, elapsed: 500))
+        #expect(settled([home, reflexive], stun: true, quiet: 300, elapsed: 500))
+        #expect(settled([home], stun: true, quiet: 0, elapsed: 3000))
+        #expect(!settled([reflexive], stun: true, quiet: 1000, elapsed: 5000))
+    }
+
+    @Test("Home-network host candidates are recognized", arguments: [
+        ("10.0.0.2", "host", true),
+        ("172.31.0.2", "host", true),
+        ("172.32.0.2", "host", false),
+        ("fd00::2", "host", true),
+        ("a1b2.local", "host", true),
+        ("192.0.2.1", "host", false),
+        ("192.168.1.2", "srflx", false),
+    ])
+    func homeNetworkHost(address: String, type: String, expected: Bool) {
+        let candidate = "candidate:1 1 udp 1 \(address) 5000 typ \(type)"
+
+        #expect(XboxConsoleICEPolicy.isHomeNetworkHost(candidate) == expected)
+    }
+
+    @Test("Only the console's idle warning is recognized")
+    func idleWarning() {
+        let target = "/streaming/sessionLifetimeManagement/serverInitiatedDisconnect"
+        func message(_ reason: String, target: String) -> Data {
+            Data(
+                #"{"type":"Message","target":"\#(target)","content":"{\"reason\":\"\#(reason)\"}"}"#.utf8
+            )
+        }
+
+        #expect(XboxCloudChannelProtocolCodec.isIdleWarning(
+            message("WarningForBeingIdle", target: target)
+        ))
+        #expect(!XboxCloudChannelProtocolCodec.isIdleWarning(message("Other", target: target)))
+        #expect(!XboxCloudChannelProtocolCodec.isIdleWarning(
+            message("WarningForBeingIdle", target: "/streaming/other")
+        ))
+    }
+
+    @Test("Sign-in validity is shown as a duration")
+    func signInValidity() {
+        let details = StatsHUDConsoleDetails(
+            totalFramesDropped: 0,
+            totalFreezes: 0,
+            signInValidity: 3 * 3600 + 5 * 60 + 59
+        )
+
+        #expect(details.signInValidityText == "3 h 5 min")
     }
 
     @Test("Only console candidates are parsed leniently")

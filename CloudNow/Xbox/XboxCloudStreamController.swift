@@ -167,6 +167,13 @@ final class XboxCloudStreamController {
     private(set) var consoleFailure: XboxConsoleFailure?
     /// The failed step and its status or code, for the first console tests.
     private(set) var consoleDiagnostic: XboxConsoleDiagnostic?
+    /// Goes up each time the console warns that the session is idle.
+    private(set) var idleWarningCount = 0
+    /// Dropped frames and freezes since the stream connected.
+    private(set) var totalFramesDropped = 0
+    private(set) var totalFreezes = 0
+    /// How long the sign-in token was still valid when the stream started.
+    private(set) var signInValidity: TimeInterval?
     private(set) var microphoneEnabledForConnection = false
     private(set) var diagnosticsEnabled = false
     private(set) var rtcEventLogActive = false
@@ -715,6 +722,13 @@ final class XboxCloudStreamController {
             }
             operation.runtime = runtime
             activeOperation = operation
+            if case .console = target {
+                signInValidity = max(0, gsSession.expiresAt.timeIntervalSince(now()))
+                runtime.setIdleWarningHandler { [weak self] in
+                    guard let self, generation == operationGeneration else { return }
+                    idleWarningCount += 1
+                }
+            }
 
             try await runtime.connect(
                 configuration: prepared.configuration,
@@ -1003,6 +1017,8 @@ final class XboxCloudStreamController {
         if nextStats != stats {
             stats = nextStats
         }
+        totalFramesDropped = snapshot.totalFramesDropped
+        totalFreezes = snapshot.totalFreezes
         if snapshot.audio != audioStats {
             audioStats = snapshot.audio
         }
@@ -1012,6 +1028,10 @@ final class XboxCloudStreamController {
         stopStatisticsMonitor()
         stats = StreamStats()
         audioStats = AudioStats()
+        idleWarningCount = 0
+        totalFramesDropped = 0
+        totalFreezes = 0
+        signInValidity = nil
         statsMode = settings.statsMode
         diagnosticsEnabled = false
         rtcEventLogActive = false

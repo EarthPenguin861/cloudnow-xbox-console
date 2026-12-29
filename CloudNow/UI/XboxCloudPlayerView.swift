@@ -37,6 +37,7 @@ struct XboxCloudPlayerView: View {
     }
 
     @State private var showsOverlay = false
+    @State private var showsIdleWarning = false
     @State private var showExitConfirmation = false
     @State private var launchAttempt: UInt64 = 0
     @State private var isEnding = false
@@ -291,6 +292,24 @@ struct XboxCloudPlayerView: View {
                 }
             }
         }
+        .overlay(alignment: .top) {
+            if showsIdleWarning {
+                Text(L10n.text("console_idle_warning"))
+                    .font(.title3.weight(.semibold))
+                    .padding(24)
+                    .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.top, 60)
+                    .accessibilityIdentifier("xbox-stream.idle-warning")
+            }
+        }
+        .task(id: controller.idleWarningCount) {
+            showsIdleWarning = controller.idleWarningCount > 0
+            guard showsIdleWarning else { return }
+            try? await Task.sleep(for: .seconds(60))
+            if !Task.isCancelled {
+                showsIdleWarning = false
+            }
+        }
         .animation(overlayAnimation, value: showsOverlay)
         .animation(overlayAnimation, value: controller.statsMode)
         .onChange(of: showsOverlay) { _, showing in
@@ -358,7 +377,14 @@ struct XboxCloudPlayerView: View {
             rtcEventLogActive: controller.rtcEventLogActive,
             qualityRequest: StatsHUDQualityRequest(
                 resolution: requestedResolutionLabel
-            )
+            ),
+            console: isConsole
+                ? StatsHUDConsoleDetails(
+                    totalFramesDropped: controller.totalFramesDropped,
+                    totalFreezes: controller.totalFreezes,
+                    signInValidity: controller.signInValidity
+                )
+                : nil
         )
     }
 

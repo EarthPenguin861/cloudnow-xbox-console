@@ -2,6 +2,11 @@ import Foundation
 
 enum L10nPTPT {
     static let strings: [String: String] = [
+        "console_idle_warning": "The Xbox says this session is idle. Press a button to keep playing.",
+        "hud_ping_xbox": "XBOX PING",
+        "microsoft_service": "Microsoft service",
+        "drops_freezes_total": "Drops / freezes (total)",
+        "sign_in_valid": "Sign-in valid for",
         "console_wake_sign_in": "The console could not be woken. Sign in again in Settings to use Wake. A console that is already on can still be played.",
         "try_anyway": "Try anyway",
         "my_consoles": "My Consoles",

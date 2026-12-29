@@ -521,6 +521,11 @@ nonisolated struct XboxCloudSessionConfiguration: Equatable, Sendable, CustomStr
     /// Console sessions offer H.264 first and drop HEVC/AV1 (no A8 decoder).
     var requiresH264 = false
 
+    /// Only console (Remote Play) configurations ask for H.264 alone.
+    var isConsoleSession: Bool {
+        requiresH264
+    }
+
     var description: String {
         "XboxCloudSessionConfiguration(serverDetails: \(serverDetails), keepAlivePulse: \(keepAlivePulse), clientStreamingConfigOverrides: \(clientStreamingConfigOverrides == nil ? "nil" : "<redacted>"))"
     }

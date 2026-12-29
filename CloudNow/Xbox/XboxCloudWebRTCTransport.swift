@@ -43,6 +43,43 @@ nonisolated struct XboxCloudVideoCodecCapability: Equatable, Sendable {
     }
 }
 
+/// When a console connection has enough local network candidates. Follows
+/// Starfold's wait (300 ms of quiet, 3 s at most), but never ends before the
+/// direct home-network address is among them.
+nonisolated enum XboxConsoleICEPolicy {
+    static let quietPeriod: Duration = .milliseconds(300)
+    static let maximumWait: Duration = .seconds(3)
+
+    static func isSettled(
+        candidates: [String],
+        expectsReflexive: Bool,
+        quiet: Duration,
+        elapsed: Duration
+    ) -> Bool {
+        guard candidates.contains(where: isHomeNetworkHost) else { return false }
+        if elapsed >= maximumWait { return true }
+        guard quiet >= quietPeriod else { return false }
+        // With a STUN server, give the public address a chance to arrive too.
+        return !expectsReflexive || candidates.contains { $0.contains(" typ srflx") }
+    }
+
+    /// A `host` candidate with a private IPv4, unique local IPv6 or mDNS address.
+    static func isHomeNetworkHost(_ candidate: String) -> Bool {
+        let fields = candidate.split(separator: " ")
+        guard fields.count >= 8, fields[6] == "typ", fields[7] == "host" else { return false }
+        let address = fields[4].lowercased()
+        if address.hasSuffix(".local") { return true }
+        if address.contains(":") {
+            return address.hasPrefix("fc") || address.hasPrefix("fd")
+        }
+        let octets = address.split(separator: ".").compactMap { UInt8($0) }
+        guard octets.count == 4 else { return false }
+        return octets[0] == 10
+            || (octets[0] == 172 && (16 ... 31).contains(octets[1]))
+            || (octets[0] == 192 && octets[1] == 168)
+    }
+}
+
 nonisolated enum XboxCloudVideoCodecPreferencePolicy {
     /// Returns capability indexes in preference order, or `nil` when WebRTC's
     /// default order is safer. Enabling HEVC keeps every fallback codec;
@@ -95,8 +132,8 @@ nonisolated enum XboxCloudVideoCodecPreferencePolicy {
         return remaining
     }
 
-    /// Puts H.264 (main, then baseline) first and removes HEVC and AV1 along
-    /// with their repair codecs. Returns `nil` if H.264 is not offered.
+    /// Puts H.264 (High, then main, then baseline) first and removes HEVC and
+    /// AV1 along with their repair codecs. Returns `nil` if H.264 is not offered.
     /// The profile ranking follows Starfold's `SDPMunger` (MIT, see
     /// THIRD_PARTY_NOTICES.md).
     static func h264CapabilityIndexes(
@@ -110,14 +147,16 @@ nonisolated enum XboxCloudVideoCodecPreferencePolicy {
             let profile = index < profileLevelIDs.count
                 ? profileLevelIDs[index]?.lowercased() ?? ""
                 : ""
-            return if profile.hasPrefix("4d") {
+            return if profile.hasPrefix("64") {
                 0
-            } else if profile.hasPrefix("42e") {
+            } else if profile.hasPrefix("4d") {
                 1
-            } else if profile.hasPrefix("420") {
+            } else if profile.hasPrefix("42e") {
                 2
-            } else {
+            } else if profile.hasPrefix("420") {
                 3
+            } else {
+                4
             }
         }
         let h264 = capabilities.indices.filter { normalized($0) == "h264" }
@@ -726,6 +765,10 @@ final class XboxCloudWebRTCTransport: NSObject {
     @ObservationIgnored private var isLocalICEGatheringComplete = false
     @ObservationIgnored private var localICEWaiter: CheckedContinuation<[XboxCloudICECandidate], Error>?
     @ObservationIgnored private var localICETimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var localICESettleTask: Task<Void, Never>?
+    @ObservationIgnored private var settlesLocalICEEarly = false
+    @ObservationIgnored private var expectsReflexiveCandidate = false
+    @ObservationIgnored private var lastLocalICECandidateAt: ContinuousClock.Instant?
     @ObservationIgnored private var disconnectGraceTask: Task<Void, Never>?
     @ObservationIgnored private var pendingPeerOperation: (any XboxCloudCallbackCancelling)?
     @ObservationIgnored private var terminalPeerFailure: (
@@ -973,6 +1016,11 @@ final class XboxCloudWebRTCTransport: NSObject {
         rtcConfiguration.bundlePolicy = .maxBundle
         rtcConfiguration.rtcpMuxPolicy = .require
         rtcConfiguration.continualGatheringPolicy = .gatherOnce
+        if configuration.isConsoleSession {
+            Self.applyConsoleSettings(to: rtcConfiguration)
+        }
+        settlesLocalICEEarly = configuration.isConsoleSession
+        expectsReflexiveCandidate = !stunURLs.isEmpty
         if !stunURLs.isEmpty {
             rtcConfiguration.iceServers = [LKRTCIceServer(urlStrings: stunURLs)]
         }
@@ -1062,6 +1110,16 @@ final class XboxCloudWebRTCTransport: NSObject {
         xboxWebRTCLog.info(
             "Prepared Xbox Cloud peer channels=\(createdChannels.count, privacy: .public)"
         )
+    }
+
+    /// Settings Starfold uses for a console on the home network: no link-local
+    /// or TCP candidates, marked packets, and an audio buffer that drains a
+    /// backlog quickly.
+    nonisolated static func applyConsoleSettings(to configuration: LKRTCConfiguration) {
+        configuration.disableLinkLocalNetworks = true
+        configuration.tcpCandidatePolicy = .disabled
+        configuration.enableDscp = true
+        configuration.audioJitterBufferFastAccelerate = true
     }
 
     /// Applies only capabilities WebRTC says this receiver supports. Failure is
@@ -1222,6 +1280,11 @@ final class XboxCloudWebRTCTransport: NSObject {
         localICECandidateKeys.removeAll(keepingCapacity: true)
         localICECollectionError = nil
         isLocalICEGatheringComplete = false
+        localICESettleTask?.cancel()
+        localICESettleTask = nil
+        settlesLocalICEEarly = false
+        expectsReflexiveCandidate = false
+        lastLocalICECandidateAt = nil
         stopRTCEventLog()
     }
 
@@ -1489,6 +1552,7 @@ final class XboxCloudWebRTCTransport: NSObject {
 
         let key = "\(candidate.sdpMid ?? "")|\(candidate.sdpMLineIndex)|\(candidate.sdp)"
         guard localICECandidateKeys.insert(key).inserted else { return }
+        lastLocalICECandidateAt = .now
         localICECandidates.append(
             XboxCloudICECandidate(
                 candidate: candidate.sdp,
@@ -1520,6 +1584,8 @@ final class XboxCloudWebRTCTransport: NSObject {
         localICEWaiter = nil
         localICETimeoutTask?.cancel()
         localICETimeoutTask = nil
+        localICESettleTask?.cancel()
+        localICESettleTask = nil
 
         if let localICECollectionError {
             waiter.resume(throwing: localICECollectionError)
@@ -1529,6 +1595,36 @@ final class XboxCloudWebRTCTransport: NSObject {
             )
         } else {
             waiter.resume(returning: localICECandidates)
+        }
+    }
+
+    /// Ends a console's wait for candidates without waiting for gathering to
+    /// finish, once `XboxConsoleICEPolicy` says enough has arrived.
+    private func startSettlingLocalICE() {
+        let startedAt = ContinuousClock.now
+        localICESettleTask?.cancel()
+        localICESettleTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .milliseconds(50))
+                } catch {
+                    return
+                }
+                guard let self, localICEWaiter != nil else { return }
+                let now = ContinuousClock.now
+                guard XboxConsoleICEPolicy.isSettled(
+                    candidates: localICECandidates.map(\.candidate),
+                    expectsReflexive: expectsReflexiveCandidate,
+                    quiet: lastLocalICECandidateAt.map { now - $0 } ?? .zero,
+                    elapsed: now - startedAt
+                ) else {
+                    continue
+                }
+                localICECandidates.append(.endOfCandidates)
+                isLocalICEGatheringComplete = true
+                completeLocalICEWaitIfPossible()
+                return
+            }
         }
     }
 
@@ -1543,6 +1639,8 @@ final class XboxCloudWebRTCTransport: NSObject {
         localICEWaiter = nil
         localICETimeoutTask?.cancel()
         localICETimeoutTask = nil
+        localICESettleTask?.cancel()
+        localICESettleTask = nil
         waiter.resume(throwing: CancellationError())
     }
 
@@ -1836,6 +1934,9 @@ extension XboxCloudWebRTCTransport: XboxCloudWebRTCNegotiatingPeer {
                         return
                     }
                     await self?.timeOutLocalICEWait()
+                }
+                if settlesLocalICEEarly {
+                    startSettlingLocalICE()
                 }
                 completeLocalICEWaitIfPossible()
             }

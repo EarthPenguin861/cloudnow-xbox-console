@@ -250,6 +250,27 @@ nonisolated enum XboxCloudChannelProtocolCodec {
         }
     }
 
+    /// Xbox announces that it will soon drop an idle session with a
+    /// server-initiated disconnect message whose reason says it is a warning.
+    static func isIdleWarning(_ data: Data) -> Bool {
+        guard data.count <= 4096,
+              let text = String(data: data, encoding: .utf8),
+              let normalized = text.replacingOccurrences(of: "\0", with: "").data(using: .utf8),
+              let envelope = try? JSONSerialization.jsonObject(with: normalized) as? [String: Any],
+              let type = envelope["type"] as? String,
+              type == "Message" || type == "TransactionStart",
+              envelope["target"] as? String
+              == "/streaming/sessionLifetimeManagement/serverInitiatedDisconnect"
+        else {
+            return false
+        }
+        var content = envelope["content"] as? [String: Any]
+        if content == nil, let encoded = envelope["content"] as? String {
+            content = try? JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any]
+        }
+        return content?["reason"] as? String == "WarningForBeingIdle"
+    }
+
     static func isHandshakeAcknowledgement(_ data: Data) -> Bool {
         guard data.count <= 4096,
               let text = String(data: data, encoding: .utf8)
@@ -3127,6 +3148,8 @@ nonisolated enum XboxCloudInputValueMapper {
 final class XboxCloudInputDriver {
     private(set) var isReady = false
     var menuToggleHandler: (@MainActor @Sendable () -> Void)?
+    /// Set before `attach` for console sessions only.
+    var idleWarningHandler: (@MainActor @Sendable () -> Void)?
 
     @ObservationIgnored private weak var transport: XboxCloudWebRTCTransport?
     @ObservationIgnored private let notificationCenter: NotificationCenter
@@ -3203,7 +3226,17 @@ final class XboxCloudInputDriver {
                 generation: generation
             )
         }
-        transport.onChannelMessage = { [worker] kind, data, _ in
+        let reportsIdleWarning = idleWarningHandler != nil
+        transport.onChannelMessage = { [weak self, worker] kind, data, _ in
+            if reportsIdleWarning, kind == .message,
+               XboxCloudChannelProtocolCodec.isIdleWarning(data)
+            {
+                Task { @MainActor [weak self] in
+                    guard let self, attachmentGeneration == generation else { return }
+                    idleWarningHandler?()
+                }
+                return
+            }
             switch kind {
             case .message, .input, .unreliableInput, .reliableInput:
                 worker.received(data, on: kind, generation: generation)
