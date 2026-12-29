@@ -82,6 +82,10 @@ struct XboxLoginView: View {
                     .font(.caption)
                     .foregroundStyle(.tertiary)
 
+                Text(L10n.text("own_console_needs_no_subscription"))
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+
                 Button(L10n.text("choose_another_service"), action: cancel)
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
@@ -183,6 +187,7 @@ struct XboxMainTabView: View {
     @State private var inputDeviceMonitor: CloudInputDeviceMonitor
     private let account: XboxCloudAuthorizedAccount
     private let fallbackProvider: CloudGamingProvider?
+    private let remotePlay: XboxRemotePlayEnvironment?
 
     init(
         configuration: XboxCloudServiceConfiguration,
@@ -223,6 +228,7 @@ struct XboxMainTabView: View {
         #endif
         self.account = account
         self.fallbackProvider = fallbackProvider
+        remotePlay = configuration.remotePlay
     }
 
     var body: some View {
@@ -265,6 +271,16 @@ struct XboxMainTabView: View {
                 )
                 .accessibilityIdentifier("xbox-browse-screen")
             }
+            if let remotePlay {
+                Tab(L10n.text("my_consoles"), systemImage: "xbox.logo", value: XboxAppTab.consoles) {
+                    XboxConsolesView(
+                        remotePlay: remotePlay,
+                        account: account,
+                        controllerNavigation: controllerNavigation
+                    )
+                    .accessibilityIdentifier("xbox-consoles-screen")
+                }
+            }
             Tab(L10n.text("settings"), systemImage: "gearshape.fill", value: XboxAppTab.settings) {
                 XboxSettingsView(fallbackProvider: fallbackProvider)
                     .accessibilityIdentifier("xbox-settings-screen")
@@ -297,7 +313,12 @@ struct XboxMainTabView: View {
                 MemoryLifecycleCoordinator.shared.streamWillOpen()
             }
         }
-        .onChange(of: selectedTab) { _, tab in
+        .onChange(of: selectedTab) { previous, tab in
+            // Controller tab stepping must pass over a hidden Consoles tab.
+            if tab == .consoles, remotePlay == nil {
+                selectedTab = previous == .browse ? .settings : .browse
+                return
+            }
             guard let scope = tab.catalogScope else { return }
             modeViewModel.catalogViewModel.setCatalogScope(scope)
         }
@@ -306,8 +327,9 @@ struct XboxMainTabView: View {
             onDismiss: restorePlaybackFocus
         ) { request in
             XboxCloudPlayerView(
-                item: request.item,
-                route: request.route,
+                title: request.item.title,
+                target: .title(request.route.titleID),
+                isFreeWithAds: request.route.accessKind == .freeWithAds,
                 account: account,
                 settings: request.settings,
                 controller: request.controller,
@@ -403,7 +425,7 @@ struct XboxMainTabView: View {
             libraryPlaybackFocusRestoreID = pendingPlaybackFocusRestoreID
         case .browse:
             browsePlaybackFocusRestoreID = pendingPlaybackFocusRestoreID
-        case .home, .settings, nil:
+        case .home, .consoles, .settings, nil:
             break
         }
     }
@@ -4610,6 +4632,7 @@ private nonisolated enum XboxAppTab: CloudNowTabSelection {
     case home
     case library
     case browse
+    case consoles
     case settings
 
     static let first = XboxAppTab.home
@@ -4622,6 +4645,8 @@ private nonisolated enum XboxAppTab: CloudNowTabSelection {
         case .library:
             .browse
         case .browse:
+            .consoles
+        case .consoles:
             .settings
         case .settings:
             .home
@@ -4636,8 +4661,10 @@ private nonisolated enum XboxAppTab: CloudNowTabSelection {
             .home
         case .browse:
             .library
-        case .settings:
+        case .consoles:
             .browse
+        case .settings:
+            .consoles
         }
     }
 
@@ -4647,7 +4674,7 @@ private nonisolated enum XboxAppTab: CloudNowTabSelection {
             .library
         case .browse:
             .browse
-        case .home, .settings:
+        case .home, .consoles, .settings:
             nil
         }
     }

@@ -19,8 +19,10 @@ struct XboxCloudPlayerView: View {
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @Environment(CloudSessionCoordinator.self) private var cloudSessionCoordinator
     @Environment(CloudInputDeviceMonitor.self) private var inputDeviceMonitor
-    let item: XboxCatalogItem
-    let route: XboxCloudTitleRoute
+    /// Shown while launching: a game title or the console name.
+    let title: String
+    let target: XboxCloudStreamTarget
+    var isFreeWithAds = false
     let account: XboxCloudAuthorizedAccount
     let settings: XboxCloudStreamSettings
     let controller: XboxCloudStreamController
@@ -28,6 +30,11 @@ struct XboxCloudPlayerView: View {
     let onStreamStarted: () -> Void
     let onStatsModeChanged: (StreamStatsMode) -> Void
     let onDismiss: () -> Void
+
+    private var isConsole: Bool {
+        if case .console = target { return true }
+        return false
+    }
 
     @State private var showsOverlay = false
     @State private var showExitConfirmation = false
@@ -67,7 +74,7 @@ struct XboxCloudPlayerView: View {
                     try await controller.start(
                         // Xbox represents the access lane in the title route. Its play
                         // request has no separate free-with-ads or ad-receipt parameter.
-                        gameID: route.titleID,
+                        target: target,
                         account: account,
                         locale: settings.effectiveGameLanguage(
                             defaultLocale: L10n.localeCode
@@ -119,8 +126,9 @@ struct XboxCloudPlayerView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .background else { return }
+            // A console session is never parked: End frees the console at once.
             switch XboxCloudBackgroundSessionPolicy.action(
-                canLeaveSession: controller.canLeaveSession
+                canLeaveSession: controller.canLeaveSession && !isConsole
             ) {
             case .leave:
                 leaveSession()
@@ -177,11 +185,11 @@ struct XboxCloudPlayerView: View {
                 .foregroundStyle(statusTint)
                 .accessibilityHidden(true)
 
-            Text(item.title)
+            Text(title)
                 .font(.largeTitle.bold())
                 .multilineTextAlignment(.center)
 
-            if route.accessKind == .freeWithAds {
+            if isFreeWithAds {
                 Label(
                     L10n.text("free_with_ads"),
                     systemImage: "play.rectangle.on.rectangle"
@@ -305,13 +313,26 @@ struct XboxCloudPlayerView: View {
                 controller.setStatsMode(next)
                 onStatsModeChanged(next)
             },
-            onLeave: leaveSession,
+            onLeave: isConsole ? nil : leaveSession,
             onEndRequest: {
                 showExitConfirmation = true
             },
             isEndDisabled: isEnding,
             accessibilityPrefix: "xbox-stream",
-            providerActions: { EmptyView() },
+            providerActions: {
+                if isConsole {
+                    Button {
+                        toggleOverlay()
+                        controller.setInputPaused(false)
+                        controller.tapGuideButton()
+                    } label: {
+                        Label(L10n.text("xbox_button"), systemImage: "xbox.logo")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("xbox-stream.guide")
+                }
+            },
             footer: { EmptyView() }
         )
     }
@@ -355,11 +376,11 @@ struct XboxCloudPlayerView: View {
         }
         return switch controller.state {
         case .idle:
-            L10n.format("starting_game", item.title)
+            L10n.format("starting_game", title)
         case .requestingAccess:
-            L10n.format("starting_game", item.title)
+            L10n.format("starting_game", title)
         case .allocating:
-            L10n.format("starting_game", item.title)
+            L10n.format("starting_game", title)
         case .waiting:
             L10n.text("in_queue")
         case .provisioning:
@@ -524,6 +545,10 @@ struct XboxCloudPlayerView: View {
             return localFailureMessage
         }
         guard case let .failed(message) = controller.state else { return nil }
+        if let failure = controller.consoleFailure {
+            let text = L10n.text(failure.messageKey)
+            return failure.detail.map { "\(text) (\($0))" } ?? text
+        }
         #if DEBUG
             return message
         #else
@@ -579,7 +604,7 @@ struct XboxCloudPlayerView: View {
                 serverSessionLease = try cloudSessionCoordinator
                     .reserveServerSession(
                         provider: .xboxCloudGaming,
-                        serverSessionID: "\(account.activityScopeIdentifier):\(route.titleID)",
+                        serverSessionID: "\(account.activityScopeIdentifier):\(target.identifier)",
                         actions: actions
                     )
             }
