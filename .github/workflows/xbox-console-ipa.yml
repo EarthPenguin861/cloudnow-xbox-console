@@ -1,0 +1,91 @@
+name: Xbox Console Test IPA
+
+# Manual only. Builds an unsigned IPA for sideloading; creates no release and
+# needs no secrets. GitHub offers the "Run workflow" button only when this file
+# is also on the repository's default branch.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Print Xcode version
+        run: xcodebuild -version
+
+      - name: Resolve SPM dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project CloudNow.xcodeproj \
+            -scheme CloudNow \
+            -clonedSourcePackagesDirPath .spm-packages
+
+      - name: Archive
+        run: |
+          xcodebuild archive \
+            -project CloudNow.xcodeproj \
+            -scheme CloudNow \
+            -configuration Release \
+            -destination "generic/platform=tvOS" \
+            -archivePath "$RUNNER_TEMP/CloudNow.xcarchive" \
+            -clonedSourcePackagesDirPath .spm-packages \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/Payload" "$RUNNER_TEMP/ipa"
+          cp -R "$RUNNER_TEMP/CloudNow.xcarchive/Products/Applications/CloudNow.app" \
+            "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP"
+          zip -qry ipa/CloudNow.ipa Payload
+          cd ipa
+          shasum -a 256 CloudNow.ipa | tee CloudNow.ipa.sha256
+          cat CloudNow.ipa.sha256 >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cloudnow-xbox-console-ipa-${{ github.sha }}
+          path: ${{ runner.temp }}/ipa/
+          if-no-files-found: error
+          retention-days: 14
+
+  # Separate from the build, so a test failure shows without hiding the IPA.
+  unit-tests:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CLOUDNOW_DISABLE_LIVE_SERVICES: "1"
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Run unit tests
+        run: Scripts/test.sh --unit
+
+      - name: Upload failed test result
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cloudnow-xbox-console-xcresult-${{ github.sha }}
+          path: TestArtifacts/**/*.xcresult
+          if-no-files-found: warn
+          retention-days: 14
