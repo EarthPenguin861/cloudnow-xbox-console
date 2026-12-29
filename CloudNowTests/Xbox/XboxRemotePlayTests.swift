@@ -71,15 +71,18 @@ struct XboxRemotePlayTests {
         let account = try await vault.store(
             identifier: "fixture",
             credentials: [makeCredential(.cloudGaming)],
-            enrichmentRelyingParties: [.xboxLive],
+            enrichmentRelyingParties: [.xboxLive, .contentAccess],
             requestEnrichment: {
                 await attempts.next() == 1 ? [] : [makeCredential(.xboxLive)]
             }
         )
 
+        // Waits for the first, failed request without ever repeating it, so the
+        // retry below does not depend on how fast that request ran.
         await #expect(throws: XboxLiveAuthorizationError.self) {
-            try await vault.credential(for: account, relyingParty: .xboxLive)
+            try await vault.credential(for: account, relyingParty: .contentAccess)
         }
+        #expect(await attempts.count == 1)
         let credential = try await vault.credential(for: account, relyingParty: .xboxLive)
 
         #expect(credential.relyingParty == .xboxLive)
