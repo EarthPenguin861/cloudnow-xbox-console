@@ -31,6 +31,10 @@ struct XboxCloudPlayerView: View {
     let onStatsModeChanged: (StreamStatsMode) -> Void
     let onDismiss: () -> Void
 
+    private var leaseProvider: CloudGamingProvider {
+        isConsole ? .myConsoles : .xboxCloudGaming
+    }
+
     private var isConsole: Bool {
         if case .console = target { return true }
         return false
@@ -628,14 +632,14 @@ struct XboxCloudPlayerView: View {
                 }
                 serverSessionLease = try cloudSessionCoordinator
                     .adoptParkedServerSession(
-                        provider: .xboxCloudGaming,
+                        provider: leaseProvider,
                         serverSessionID: sessionID,
                         actions: actions
                     )
             } else {
                 serverSessionLease = try cloudSessionCoordinator
                     .reserveServerSession(
-                        provider: .xboxCloudGaming,
+                        provider: leaseProvider,
                         serverSessionID: "\(account.activityScopeIdentifier):\(target.identifier)",
                         actions: actions
                     )
@@ -662,7 +666,7 @@ struct XboxCloudPlayerView: View {
         }
         do {
             localPeerLease = try cloudSessionCoordinator.attachLocalPeer(
-                for: .xboxCloudGaming
+                for: leaseProvider
             )
             return true
         } catch {

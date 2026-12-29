@@ -23,7 +23,9 @@ struct XboxLoginView: View {
             case .awaitingUser, .polling:
                 if let authorization = xboxAuthManager.authorization {
                     CloudNowDeviceCodeView(
-                        title: L10n.text("sign_in_to_xbox_cloud_gaming"),
+                        title: L10n.text(
+                            isForConsoles ? "sign_in_to_my_consoles" : "sign_in_to_xbox_cloud_gaming"
+                        ),
                         code: authorization.userCode,
                         verificationURL: displayURL(authorization.verificationURI),
                         verificationURLComplete: authorization.qrVerificationURI.absoluteString,
@@ -58,10 +60,14 @@ struct XboxLoginView: View {
         }
     }
 
+    private var isForConsoles: Bool {
+        providerCoordinator.selectedProvider == .myConsoles
+    }
+
     private var loginPrompt: some View {
         VStack(spacing: 48) {
             CloudNowBrandHeader(
-                subtitle: L10n.text("xbox_cloud_gaming"),
+                subtitle: isForConsoles ? L10n.text("my_consoles") : L10n.text("xbox_cloud_gaming"),
                 primaryForegroundColor: .primary,
                 secondaryForegroundColor: .secondary
             )
@@ -78,9 +84,11 @@ struct XboxLoginView: View {
                 .buttonStyle(.bordered)
                 .tint(.blue)
 
-                Text(L10n.text("requires_xbox_cloud_subscription"))
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
+                if !isForConsoles {
+                    Text(L10n.text("requires_xbox_cloud_subscription"))
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
 
                 Text(L10n.text("own_console_needs_no_subscription"))
                     .font(.caption)
@@ -187,7 +195,6 @@ struct XboxMainTabView: View {
     @State private var inputDeviceMonitor: CloudInputDeviceMonitor
     private let account: XboxCloudAuthorizedAccount
     private let fallbackProvider: CloudGamingProvider?
-    private let remotePlay: XboxRemotePlayEnvironment?
 
     init(
         configuration: XboxCloudServiceConfiguration,
@@ -228,7 +235,6 @@ struct XboxMainTabView: View {
         #endif
         self.account = account
         self.fallbackProvider = fallbackProvider
-        remotePlay = configuration.remotePlay
     }
 
     var body: some View {
@@ -271,16 +277,6 @@ struct XboxMainTabView: View {
                 )
                 .accessibilityIdentifier("xbox-browse-screen")
             }
-            if let remotePlay {
-                Tab(L10n.text("my_consoles"), systemImage: "xbox.logo", value: XboxAppTab.consoles) {
-                    XboxConsolesView(
-                        remotePlay: remotePlay,
-                        account: account,
-                        controllerNavigation: controllerNavigation
-                    )
-                    .accessibilityIdentifier("xbox-consoles-screen")
-                }
-            }
             Tab(L10n.text("settings"), systemImage: "gearshape.fill", value: XboxAppTab.settings) {
                 XboxSettingsView(fallbackProvider: fallbackProvider)
                     .accessibilityIdentifier("xbox-settings-screen")
@@ -313,12 +309,7 @@ struct XboxMainTabView: View {
                 MemoryLifecycleCoordinator.shared.streamWillOpen()
             }
         }
-        .onChange(of: selectedTab) { previous, tab in
-            // Controller tab stepping must pass over a hidden Consoles tab.
-            if tab == .consoles, remotePlay == nil {
-                selectedTab = previous == .browse ? .settings : .browse
-                return
-            }
+        .onChange(of: selectedTab) { _, tab in
             guard let scope = tab.catalogScope else { return }
             modeViewModel.catalogViewModel.setCatalogScope(scope)
         }
@@ -425,7 +416,7 @@ struct XboxMainTabView: View {
             libraryPlaybackFocusRestoreID = pendingPlaybackFocusRestoreID
         case .browse:
             browsePlaybackFocusRestoreID = pendingPlaybackFocusRestoreID
-        case .home, .consoles, .settings, nil:
+        case .home, .settings, nil:
             break
         }
     }
@@ -4200,10 +4191,15 @@ private struct XboxSettingsView: View {
                         signOut()
                     } label: {
                         HStack {
-                            Label(
-                                L10n.text("sign_out"),
-                                systemImage: "rectangle.portrait.and.arrow.right"
-                            )
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label(
+                                    L10n.text("sign_out"),
+                                    systemImage: "rectangle.portrait.and.arrow.right"
+                                )
+                                Text(L10n.text("sign_out_also_consoles"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                             if isSigningOut {
                                 Spacer()
                                 ProgressView()
@@ -4632,7 +4628,6 @@ private nonisolated enum XboxAppTab: CloudNowTabSelection {
     case home
     case library
     case browse
-    case consoles
     case settings
 
     static let first = XboxAppTab.home
@@ -4645,8 +4640,6 @@ private nonisolated enum XboxAppTab: CloudNowTabSelection {
         case .library:
             .browse
         case .browse:
-            .consoles
-        case .consoles:
             .settings
         case .settings:
             .home
@@ -4661,10 +4654,8 @@ private nonisolated enum XboxAppTab: CloudNowTabSelection {
             .home
         case .browse:
             .library
-        case .consoles:
-            .browse
         case .settings:
-            .consoles
+            .browse
         }
     }
 
@@ -4674,7 +4665,7 @@ private nonisolated enum XboxAppTab: CloudNowTabSelection {
             .library
         case .browse:
             .browse
-        case .home, .consoles, .settings:
+        case .home, .settings:
             nil
         }
     }

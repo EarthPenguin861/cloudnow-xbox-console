@@ -164,7 +164,7 @@ private struct CloudServiceChoiceLabel: View {
             }
         }
         .foregroundStyle(isFocused ? .black : .primary)
-        .frame(width: 410, height: 150)
+        .frame(width: 360, height: 150)
         .contentShape(Rectangle())
     }
 }

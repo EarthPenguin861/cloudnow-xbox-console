@@ -2,6 +2,10 @@ import Foundation
 
 enum L10nZHHans {
     static let strings: [String: String] = [
+        "console_quality_warning": "May stutter and may not look sharper, especially when the Apple TV outputs 1080p.",
+        "sign_in_to_my_consoles": "Sign in to My Consoles",
+        "sign_out_also_xbox": "Also signs you out of Xbox Cloud Gaming.",
+        "sign_out_also_consoles": "Also signs you out of My Consoles.",
         "console_idle_warning": "The Xbox says this session is idle. Press a button to keep playing.",
         "hud_ping_xbox": "XBOX PING",
         "microsoft_service": "Microsoft service",

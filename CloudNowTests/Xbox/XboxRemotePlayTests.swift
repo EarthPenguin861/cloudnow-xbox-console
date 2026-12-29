@@ -220,6 +220,12 @@ struct XboxRemotePlayTests {
             for: console,
             settings: XboxCloudStreamSettings(displayResolution: .hd)
         ) == "android")
+        for resolution in [XboxCloudDisplayResolution.fullHDHighQuality, .qhd] {
+            #expect(XboxCloudStreamController.launchOSName(
+                for: console,
+                settings: XboxCloudStreamSettings(displayResolution: resolution)
+            ) == "tizen")
+        }
         #expect(XboxCloudStreamController.launchOSName(
             for: .title("1"),
             settings: XboxCloudStreamSettings()
@@ -243,6 +249,36 @@ struct XboxRemotePlayTests {
         )
 
         #expect(indexes == [3, 2, 4])
+    }
+
+    @Test("My Consoles is its own service that shares the Xbox sign-in")
+    @MainActor
+    func separateService() {
+        #expect(CloudGamingProvider.allCases.contains(.myConsoles))
+        let removed = PersistentDataClearResult(
+            geForceNowCredentialsRemoved: true,
+            xboxCredentialsRemoved: false,
+            boosteroidCredentialsRemoved: true
+        )
+        #expect(removed.remainingProvider(preferring: .myConsoles) == .myConsoles)
+    }
+
+    @Test("Console settings default to 1080p and are stored apart from cloud settings")
+    @MainActor
+    func consoleSettings() throws {
+        let name = "XboxRemotePlayTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+
+        let fresh = MyConsolesSettings(defaults: defaults)
+        #expect(fresh.stream.displayResolution == .fullHD)
+        fresh.stream.displayResolution = .qhd
+
+        #expect(MyConsolesSettings(defaults: defaults).stream.displayResolution == .qhd)
+        #expect(defaults.data(forKey: "xbox.streamSettings.v1") == nil)
+        #expect(MyConsolesQuality.supported(.automatic) == .fullHD)
+        #expect(!MyConsolesQuality.isHigh(.fullHD))
+        #expect(MyConsolesQuality.isHigh(.fullHDHighQuality))
     }
 
     @Test("High profile leads Constrained Baseline")

@@ -5,6 +5,8 @@ nonisolated enum CloudGamingProvider: String, CaseIterable, Codable, Hashable, I
     case geForceNow = "geforce-now"
     case xboxCloudGaming = "xbox-cloud-gaming"
     case boosteroid
+    /// Remote Play to the user's own console, with the Xbox Microsoft sign-in.
+    case myConsoles = "my-consoles"
 
     var id: String {
         rawValue
@@ -18,6 +20,8 @@ nonisolated enum CloudGamingProvider: String, CaseIterable, Codable, Hashable, I
             "Boosteroid"
         case .xboxCloudGaming:
             "Xbox Cloud Gaming"
+        case .myConsoles:
+            "My Consoles"
         }
     }
 
@@ -31,6 +35,8 @@ nonisolated enum CloudGamingProvider: String, CaseIterable, Codable, Hashable, I
             "Boosteroid"
         case .xboxCloudGaming:
             "Xbox"
+        case .myConsoles:
+            "Consoles"
         }
     }
 
@@ -42,6 +48,8 @@ nonisolated enum CloudGamingProvider: String, CaseIterable, Codable, Hashable, I
             "cloud.fill"
         case .xboxCloudGaming:
             "gamecontroller.fill"
+        case .myConsoles:
+            "xbox.logo"
         }
     }
 }

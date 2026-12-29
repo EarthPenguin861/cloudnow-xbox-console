@@ -115,9 +115,8 @@ final class XboxConsolesViewModel {
 
 struct XboxConsolesView: View {
     @Environment(XboxAuthManager.self) private var xboxAuthManager
-    @Environment(XboxCloudModeViewModel.self) private var modeViewModel
+    @Environment(MyConsolesSettings.self) private var settings
     @Environment(CloudInputDeviceMonitor.self) private var inputDeviceMonitor
-    @AppStorage("cloudnow.xbox.console.resolution") private var resolution = "1080"
     @State private var viewModel: XboxConsolesViewModel
     @State private var streamController: XboxCloudStreamController?
     @State private var request: Request?
@@ -160,16 +159,6 @@ struct XboxConsolesView: View {
                 consoleSections
 
                 Section {
-                    CloudNowSettingSelectionRow(
-                        L10n.text("resolution"),
-                        selection: $resolution,
-                        accessibilityIdentifier: "xbox-consoles.resolution",
-                        options: [
-                            CloudNowSettingOption(value: "1080", title: "1080p"),
-                            CloudNowSettingOption(value: "720", title: "720p"),
-                        ]
-                    )
-
                     Button(L10n.text("refresh_consoles")) {
                         Task { await viewModel.refresh() }
                     }
@@ -209,7 +198,7 @@ struct XboxConsolesView: View {
                 continuesExistingSession: false,
                 onStreamStarted: {},
                 onStatsModeChanged: { mode in
-                    modeViewModel.streamSettings.statsMode = mode
+                    settings.stream.statsMode = mode
                 },
                 onDismiss: {
                     self.request = nil
@@ -318,10 +307,9 @@ struct XboxConsolesView: View {
             return try await xboxAuthManager.xboxCloudTransferToken()
         }
         streamController = controller
-        var settings = modeViewModel.streamSettings
-        settings.displayResolution = resolution == "720" ? .hd : .fullHD
-        settings.codecPreference = .automatic
-        let launch = Request(console: console, settings: settings, controller: controller)
+        var launchSettings = settings.stream
+        launchSettings.codecPreference = .automatic
+        let launch = Request(console: console, settings: launchSettings, controller: controller)
         guard console.canWake else {
             request = launch
             return

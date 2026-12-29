@@ -60,6 +60,7 @@ struct CloudNowApp: App {
                     GFNCapabilityAdapter(),
                     BoosteroidCapabilityAdapter(),
                     XboxCapabilityAdapter(environment: xboxEnvironment),
+                    MyConsolesCapabilityAdapter(environment: xboxEnvironment),
                 ],
                 initialSelection: usesUITestFixtures && !showsServiceChooserFixture
                     ? .geForceNow
@@ -88,6 +89,7 @@ struct CloudNowApp: App {
                     GFNCapabilityAdapter(),
                     BoosteroidCapabilityAdapter(),
                     XboxCapabilityAdapter(environment: xboxEnvironment),
+                    MyConsolesCapabilityAdapter(environment: xboxEnvironment),
                 ]
             )
             let xboxAuthManager = XboxAuthManager(
@@ -208,6 +210,17 @@ struct CloudNowApp: App {
                                 : nil
                         )
                     }
+                case .myConsoles:
+                    if !xboxAuthManager.canRequestMicrosoftDeviceCode {
+                        XboxCloudConfigurationRequiredView()
+                    } else if xboxAuthManager.isXboxCloudAuthorized,
+                              let account = xboxAuthManager.authorizedAccount,
+                              let remotePlay = xboxEnvironment.service?.remotePlay
+                    {
+                        MyConsolesTabView(remotePlay: remotePlay, account: account)
+                    } else {
+                        XboxLoginView()
+                    }
                 }
             } else {
                 CloudServiceSelectionView()
@@ -249,7 +262,7 @@ struct CloudNowApp: App {
         switch providerCoordinator.selectedProvider {
         case .geForceNow:
             return authManager.startupPhase != .ready
-        case .xboxCloudGaming:
+        case .xboxCloudGaming, .myConsoles:
             return xboxAuthManager.startupPhase != .ready
         case .boosteroid, nil:
             return false
@@ -267,7 +280,7 @@ struct CloudNowApp: App {
         switch providerCoordinator.selectedProvider {
         case .geForceNow:
             await authManager.restorePersistedSession()
-        case .xboxCloudGaming:
+        case .xboxCloudGaming, .myConsoles:
             await xboxAuthManager.restorePersistedSession()
         case nil where providerCoordinator.requiresLegacyGeForceNowMigration:
             await authManager.restorePersistedSession()
@@ -294,16 +307,16 @@ struct CloudNowApp: App {
                 return
             }
             await authManager.activateForCurrentProvider()
-        case .xboxCloudGaming:
+        case let provider? where provider == .xboxCloudGaming || provider == .myConsoles:
             authManager.deactivateForInactiveProvider()
             await xboxAuthManager.restorePersistedSession()
             guard !Task.isCancelled,
-                  providerCoordinator.selectedProvider == .xboxCloudGaming
+                  providerCoordinator.selectedProvider == provider
             else {
                 return
             }
             await xboxAuthManager.activateXboxCloudAccess()
-        case .boosteroid, nil:
+        default:
             authManager.deactivateForInactiveProvider()
             await xboxAuthManager.deactivateForInactiveProvider()
         }
@@ -483,6 +496,15 @@ private struct AuthRestorationView: View {
                         } else {
                             XboxLoginView(fallbackProvider: .geForceNow)
                         }
+                    case .myConsoles:
+                        if xboxAuthManager.isXboxCloudAuthorized,
+                           let account = xboxAuthManager.authorizedAccount,
+                           let remotePlay = xboxServiceConfiguration?.remotePlay
+                        {
+                            MyConsolesTabView(remotePlay: remotePlay, account: account)
+                        } else {
+                            XboxLoginView()
+                        }
                     case nil:
                         CloudServiceSelectionView()
                     }
@@ -499,7 +521,7 @@ private struct AuthRestorationView: View {
                 case .geForceNow:
                     await xboxAuthManager.deactivateForInactiveProvider()
                     await authManager.activateForCurrentProvider()
-                case .xboxCloudGaming:
+                case .xboxCloudGaming, .myConsoles:
                     authManager.deactivateForInactiveProvider()
                     await xboxAuthManager.activateXboxCloudAccess()
                 case .boosteroid, nil:

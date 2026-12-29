@@ -795,8 +795,9 @@ final class XboxCloudStreamController {
         }
     }
 
-    /// A console picks its stream resolution from the operating system the
-    /// client reports: `windows` gets 1080p and `android` gets 720p.
+    /// A console picks its stream quality from the operating system the client
+    /// reports: `android` gets 720p, `windows` 1080p and `tizen` the highest
+    /// (the mapping of Starfold's `StreamQuality`, MIT).
     nonisolated static func launchOSName(
         for target: XboxCloudStreamTarget,
         settings: XboxCloudStreamSettings
@@ -804,6 +805,7 @@ final class XboxCloudStreamController {
         guard case .console = target else { return "tvOS" }
         return switch settings.displayResolution {
         case .hd, .hdHighQuality: "android"
+        case .fullHDHighQuality, .qhd: "tizen"
         default: "windows"
         }
     }

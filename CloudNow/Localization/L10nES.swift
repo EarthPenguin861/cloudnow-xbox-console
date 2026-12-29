@@ -2,6 +2,10 @@ import Foundation
 
 enum L10nES {
     static let strings: [String: String] = [
+        "console_quality_warning": "Puede dar tirones y quizá no se vea más nítido, sobre todo si el Apple TV emite a 1080p.",
+        "sign_in_to_my_consoles": "Inicia sesión en Mis consolas",
+        "sign_out_also_xbox": "También cierra tu sesión en Xbox Cloud Gaming.",
+        "sign_out_also_consoles": "También cierra tu sesión en Mis consolas.",
         "console_idle_warning": "La Xbox indica que la sesión está inactiva. Pulsa un botón para seguir jugando.",
         "hud_ping_xbox": "PING XBOX",
         "microsoft_service": "Servicio de Microsoft",

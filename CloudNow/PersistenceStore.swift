@@ -104,7 +104,7 @@ nonisolated struct PersistentDataClearResult: Equatable, Sendable {
         let retained = CloudGamingProvider.allCases.filter { provider in
             switch provider {
             case .geForceNow: !geForceNowCredentialsRemoved
-            case .xboxCloudGaming: !xboxCredentialsRemoved
+            case .xboxCloudGaming, .myConsoles: !xboxCredentialsRemoved
             case .boosteroid: !boosteroidCredentialsRemoved
             }
         }
@@ -849,6 +849,11 @@ actor AppPersistenceStore {
     ) -> ProviderPersistentDataClearResult {
         let credentialsRemoved: Bool
         switch provider {
+        case .myConsoles:
+            // The Microsoft sign-in belongs to Xbox Cloud Gaming too, so only
+            // this service's own settings are removed.
+            preferences.removeObject(forKey: MyConsolesSettings.storageKey)
+            credentialsRemoved = true
         case .boosteroid:
             credentialResetGenerations.withLock { $0.boosteroid &+= 1 }
             preferences.removeObject(forKey: BoosteroidMode.preferenceKey)

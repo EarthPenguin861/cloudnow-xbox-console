@@ -3,7 +3,8 @@
 ## Starfold
 
 The Xbox Remote Play support (console list, `xhome` session allocation, console
-wake command, H.264 profile ranking, and connection settings) follows code from
+wake command, H.264 profile ranking, connection settings, and stream quality
+names) follows code from
 [Starfold](https://github.com/JarvanSun/Starfold), commit 6a72044.
 
 ```

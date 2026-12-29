@@ -74,7 +74,7 @@ actor AppDataManager {
     func clearCaches(for provider: CloudGamingProvider) async throws {
         var failures: [String] = []
         switch provider {
-        case .boosteroid:
+        case .boosteroid, .myConsoles:
             break
         case .geForceNow:
             await HeroArtPrefetcher.shared.cancelAll()
