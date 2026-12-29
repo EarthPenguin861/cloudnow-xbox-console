@@ -1,0 +1,277 @@
+name: Upstream Sync and Release
+
+# Follows the stable releases of the original CloudNow. A newer one is merged in
+# the runner, built and unit tested; only if all of that works is xbox-console
+# updated and a release published. Otherwise nothing changes and the run fails.
+on:
+  schedule:
+    - cron: "43 0 * * *"
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Publish a new build even if upstream has nothing newer
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  UPSTREAM: owenselles/CloudNow
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/xbox-console'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      commit: ${{ steps.plan.outputs.commit }}
+      tag: ${{ steps.plan.outputs.tag }}
+      upstream: ${{ steps.plan.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Find the newest stable upstream release and merge it
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REBUILD: ${{ inputs.rebuild }}
+        run: |
+          set -euo pipefail
+          tag_pattern='^v[0-9][0-9A-Za-z._-]{0,60}$'
+          read -r merged_tag merged_sha < .github/upstream-release
+          latest="$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)"
+          [[ "$latest" =~ $tag_pattern ]] || { echo "Unexpected upstream tag name."; exit 1; }
+
+          ours="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')"
+          number=0
+          while IFS= read -r release; do
+            suffix="${release#"$latest-xbox."}"
+            if [[ "$suffix" != "$release" && "$suffix" =~ ^[0-9]+$ ]] && (( suffix > number )); then
+              number="$suffix"
+            fi
+          done <<< "$ours"
+          if (( number > 0 )) && [[ "$REBUILD" != "true" ]]; then
+            echo "Nothing new: $latest is already released." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          url="https://github.com/$UPSTREAM.git"
+          git fetch --quiet --no-tags "$url" "refs/tags/$latest"
+          new_sha="$(git rev-parse 'FETCH_HEAD^{commit}')"
+          if [[ "$new_sha" == "$merged_sha" ]]; then
+            commit="$GITHUB_SHA"
+          elif git merge-base --is-ancestor "$merged_sha" "$new_sha"; then
+            commit="$(.github/scripts/sync_merge.sh "$merged_sha" "$new_sha" "$latest")"
+          elif git merge-base --is-ancestor "$new_sha" "$merged_sha"; then
+            echo "Upstream's latest release $latest is older than $merged_tag; keeping ours." \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          else
+            echo "::error::The latest upstream release does not follow the merged one."
+            exit 1
+          fi
+
+          if [[ "$commit" != "$GITHUB_SHA" ]]; then
+            git update-ref refs/heads/sync-candidate "$commit"
+            git bundle create "$RUNNER_TEMP/candidate.bundle" "$GITHUB_SHA..sync-candidate"
+          fi
+          {
+            echo "build=true"
+            echo "commit=$commit"
+            echo "tag=$latest-xbox.$((number + 1))"
+            echo "upstream=$latest"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Pass the merged commit on
+        if: steps.plan.outputs.build == 'true' && steps.plan.outputs.commit != github.sha
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sync-candidate
+          path: ${{ runner.temp }}/candidate.bundle
+          if-no-files-found: error
+          retention-days: 3
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the merged commit
+        if: needs.prepare.outputs.commit != github.sha
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: sync-candidate
+          path: ${{ runner.temp }}/candidate
+
+      - name: Check out the commit to build
+        env:
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          set -euo pipefail
+          if [[ "$COMMIT" != "$GITHUB_SHA" ]]; then
+            git fetch --quiet "$RUNNER_TEMP/candidate/candidate.bundle" sync-candidate
+          fi
+          git checkout --quiet --detach "$COMMIT"
+
+      - name: Resolve SPM dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project CloudNow.xcodeproj \
+            -scheme CloudNow \
+            -clonedSourcePackagesDirPath .spm-packages
+
+      - name: Archive
+        run: |
+          xcodebuild archive \
+            -project CloudNow.xcodeproj \
+            -scheme CloudNow \
+            -configuration Release \
+            -destination "generic/platform=tvOS" \
+            -archivePath "$RUNNER_TEMP/CloudNow.xcarchive" \
+            -clonedSourcePackagesDirPath .spm-packages \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/Payload" "$RUNNER_TEMP/ipa"
+          cp -R "$RUNNER_TEMP/CloudNow.xcarchive/Products/Applications/CloudNow.app" \
+            "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP"
+          zip -qry ipa/CloudNow.ipa Payload
+          cd ipa
+          shasum -a 256 CloudNow.ipa | tee CloudNow.ipa.sha256
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sync-ipa
+          path: ${{ runner.temp }}/ipa/
+          if-no-files-found: error
+          retention-days: 14
+
+  unit-tests:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CLOUDNOW_DISABLE_LIVE_SERVICES: "1"
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the merged commit
+        if: needs.prepare.outputs.commit != github.sha
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: sync-candidate
+          path: ${{ runner.temp }}/candidate
+
+      - name: Check out the commit to test
+        env:
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          set -euo pipefail
+          if [[ "$COMMIT" != "$GITHUB_SHA" ]]; then
+            git fetch --quiet "$RUNNER_TEMP/candidate/candidate.bundle" sync-candidate
+          fi
+          git checkout --quiet --detach "$COMMIT"
+
+      - name: Run unit tests
+        run: Scripts/test.sh --unit
+
+      - name: Upload failed test result
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sync-xcresult
+          path: TestArtifacts/**/*.xcresult
+          if-no-files-found: warn
+          retention-days: 14
+
+  # The only job that may write code or releases. It runs nothing from the merge.
+  publish:
+    needs: [prepare, build, unit-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Fetch the merged commit
+        if: needs.prepare.outputs.commit != github.sha
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: sync-candidate
+          path: ${{ runner.temp }}/candidate
+
+      - name: Download IPA
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: sync-ipa
+          path: ${{ runner.temp }}/ipa
+
+      - name: Update xbox-console and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          UPSTREAM_TAG: ${{ needs.prepare.outputs.upstream }}
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/ipa" && sha256sum -c CloudNow.ipa.sha256)
+          if [[ "$COMMIT" != "$GITHUB_SHA" ]]; then
+            git fetch --quiet "$RUNNER_TEMP/candidate/candidate.bundle" sync-candidate
+            git diff --quiet "$GITHUB_SHA" "$COMMIT" -- .github/workflows .github/scripts
+            # Never forced: fails if the branch moved while this run was building.
+            git push origin "$COMMIT:refs/heads/xbox-console"
+          fi
+          notes="Unofficial modified build of CloudNow with Xbox Remote Play.
+          Based on upstream release $UPSTREAM_TAG (https://github.com/$UPSTREAM).
+          Unsigned IPA, SHA-256 $(cut -d' ' -f1 "$RUNNER_TEMP/ipa/CloudNow.ipa.sha256")."
+          gh release create "$TAG" \
+            "$RUNNER_TEMP/ipa/CloudNow.ipa" "$RUNNER_TEMP/ipa/CloudNow.ipa.sha256" \
+            --repo "$GITHUB_REPOSITORY" --target "$COMMIT" \
+            --title "$TAG" --notes "$notes" --latest
+
+  # GitHub turns schedules off in public repositories after 60 days without
+  # activity. Enabling the workflow again is meant to restart that count.
+  keep-scheduled:
+    if: github.ref == 'refs/heads/xbox-console'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/upstream-sync.yml/enable"
