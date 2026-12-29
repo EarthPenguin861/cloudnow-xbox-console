@@ -2,6 +2,8 @@ import Foundation
 
 enum L10nDA {
     static let strings: [String: String] = [
+        "console_wake_sign_in": "The console could not be woken. Sign in again in Settings to use Wake. A console that is already on can still be played.",
+        "try_anyway": "Try anyway",
         "my_consoles": "My Consoles",
         "my_consoles_note": "Plays your own Xbox over the network. No subscription is needed. Turn on Remote features on the console and use Sleep mode so it can be woken.",
         "searching_for_consoles": "Looking for your consoles...",
@@ -12,7 +14,7 @@ enum L10nDA {
         "console_asleep": "Asleep",
         "console_off": "Off. Turn it on, or set the power mode to Sleep.",
         "console_status_unknown": "Status unknown",
-        "console_remote_features_off": "Remote features are off. Turn them on in the console settings.",
+        "console_remote_features_off": "Remote features may be off. Check the console settings.",
         "console_unreachable": "The console did not answer. Check that it is on or asleep and that Remote features are on.",
         "console_connection_failed": "The video connection to the console failed. Check that both devices are on the same network.",
         "consoles_sign_in_again": "Xbox authorization expired. Sign in again in Settings.",

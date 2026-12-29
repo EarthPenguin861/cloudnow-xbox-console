@@ -545,9 +545,9 @@ struct XboxCloudPlayerView: View {
             return localFailureMessage
         }
         guard case let .failed(message) = controller.state else { return nil }
-        if let failure = controller.consoleFailure {
-            let text = L10n.text(failure.messageKey)
-            return failure.detail.map { "\(text) (\($0))" } ?? text
+        if let diagnostic = controller.consoleDiagnostic {
+            let key = controller.consoleFailure?.messageKey ?? "cloud_service_unavailable"
+            return "\(L10n.text(key)) (\(diagnostic.text))"
         }
         #if DEBUG
             return message

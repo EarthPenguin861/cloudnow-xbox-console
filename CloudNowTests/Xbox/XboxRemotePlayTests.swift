@@ -18,9 +18,134 @@ struct XboxRemotePlayTests {
         #expect(consoles.map(\.id) == ["F4000000AAAA", "F4000000BBBB"])
         #expect(consoles[0].powerState == .on)
         #expect(consoles[0].modelName == "Xbox One X")
-        #expect(consoles[0].canPlay)
-        #expect(!consoles[1].canPlay)
-        #expect(consoles[1].statusKey == "console_remote_features_off")
+        #expect(consoles[0].hintKey == nil)
+        #expect(consoles[1].statusKey == "console_off")
+        #expect(consoles[1].hintKey == "console_remote_features_off")
+    }
+
+    @Test("Unconfirmed remote-feature flags never block Wake")
+    func flagsDoNotBlock() throws {
+        let consoles = try XboxRemotePlayService.decodeRegisteredConsoles(Data(
+            #"{"result":[{"id":"id","powerState":"ConnectedStandby","remoteManagementEnabled":false,"consoleStreamingEnabled":false}]}"#.utf8
+        ))
+
+        #expect(consoles.first?.canWake == true)
+        #expect(consoles.first?.statusKey == "console_asleep")
+        #expect(consoles.first?.hintKey == "console_remote_features_off")
+    }
+
+    @Test("The console login tolerates missing market and region ranking", arguments: [
+        (#"{"name":"A","baseUri":"https://a.gssv-play-prodxhome.xboxlive.com"},{"name":"B","baseUri":"https://b.gssv-play-prodxhome.xboxlive.com"}"#, "A"),
+        (#"{"name":"A","baseUri":"https://a.gssv-play-prodxhome.xboxlive.com"},{"name":"B","baseUri":"https://b.gssv-play-prodxhome.xboxlive.com","fallbackPriority":1}"#, "B"),
+        (#"{"name":"A","baseUri":"https://a.gssv-play-prodxhome.xboxlive.com","fallbackPriority":1},{"name":"B","baseUri":"https://b.gssv-play-prodxhome.xboxlive.com","isDefault":true}"#, "B"),
+    ])
+    func remotePlayLogin(regions: String, expectedDefault: String) async throws {
+        let provider = try makeProvider(
+            configuration: try .microsoftRemotePlay(),
+            regions: regions
+        )
+
+        let session = try await provider.session(for: makeAccount())
+
+        #expect(session.defaultRegion.name == expectedDefault)
+        #expect(session.regions.filter(\.isDefault).count == 1)
+        #expect(session.market == "US")
+    }
+
+    @Test("The cloud login still requires market and region ranking")
+    func cloudLoginStaysStrict() async throws {
+        let provider = try makeProvider(
+            configuration: try .microsoftProduction(),
+            regions: #"{"name":"A","baseUri":"https://a.gssv-play-prod.xboxlive.com"}"#
+        )
+
+        await #expect(throws: (any Error).self) {
+            try await provider.session(for: makeAccount())
+        }
+    }
+
+    @Test("A failed Remote Play credential is requested again without a new sign-in")
+    func retriesConsoleCredential() async throws {
+        let vault = XboxLiveCredentialVault()
+        let attempts = AttemptCounter()
+        let account = try await vault.store(
+            identifier: "fixture",
+            credentials: [makeCredential(.cloudGaming)],
+            enrichmentRelyingParties: [.xboxLive],
+            requestEnrichment: {
+                await attempts.next() == 1 ? [] : [makeCredential(.xboxLive)]
+            }
+        )
+
+        await #expect(throws: XboxLiveAuthorizationError.self) {
+            try await vault.credential(for: account, relyingParty: .xboxLive)
+        }
+        let credential = try await vault.credential(for: account, relyingParty: .xboxLive)
+
+        #expect(credential.relyingParty == .xboxLive)
+        #expect(await attempts.count == 2)
+    }
+
+    @Test("Console list sends Starfold's headers and reports a failed status lookup")
+    func consoleListRequest() async throws {
+        let transport = RecordingHTTPTransport { request, index in
+            if index == 0 {
+                #expect(request.url?.path == "/v6/servers/home")
+                #expect(request.value(forHTTPHeaderField: "X-Gssv-Client") == "XboxComBrowser")
+                #expect(request.value(forHTTPHeaderField: "X-GSSV-Routing") == nil)
+                let device = try #require(request.value(forHTTPHeaderField: "X-MS-Device-Info"))
+                #expect(device.contains(#""name":"windows""#))
+                return StubbedHTTPResponse(json: #"{"results":[{"serverId":"F4000000AAAA"}]}"#)
+            }
+            return StubbedHTTPResponse(statusCode: 403)
+        }
+        let credentials = SingleCredentialProvider(credential: makeCredential(.xboxLive))
+        let service = try XboxRemotePlayService(
+            sessionProvider: makeProvider(
+                configuration: try .microsoftRemotePlay(),
+                regions: #"{"name":"A","baseUri":"https://a.gssv-play-prodxhome.xboxlive.com"}"#
+            ),
+            credentialProvider: credentials,
+            transport: transport
+        )
+
+        let list = try await service.consoles(for: makeAccount())
+
+        #expect(list.consoles.map(\.id) == ["F4000000AAAA"])
+        #expect(list.statusProblem?.text == "console status, HTTP 403, httpFailure")
+    }
+
+    @Test("A failed wake is reported and leaves the choice to the player")
+    @MainActor
+    func failedWake() async throws {
+        let console = XboxConsole(id: "id", name: "Den", type: nil, powerState: .standby)
+        let model = XboxConsolesViewModel(
+            service: WakeFailingService(console: console),
+            account: makeAccount(),
+            sleep: { _ in }
+        )
+
+        let outcome = await model.wake(console)
+
+        #expect(outcome == .failed)
+        #expect(model.wakeFailureKey == "console_wake_sign_in")
+        #expect(model.wakeDiagnostic?.text == "wake, credentialUnavailable")
+    }
+
+    @Test("Diagnostics name the step and status, never identifiers")
+    func diagnostics() {
+        let error = XboxCloudSessionAPIError.httpFailure(
+            operation: .create,
+            statusCode: 403,
+            serviceCode: "Forbidden"
+        )
+
+        #expect(XboxConsoleDiagnostic(error, fallbackStep: "stream start").text
+            == "session \(XboxCloudSessionAPIOperation.create.rawValue), HTTP 403, Forbidden")
+        #expect(XboxConsoleDiagnostic(
+            XboxCloudStreamLifecycleError.mediaConnectionFailed(message: "private detail"),
+            fallbackStep: "stream start"
+        ).text == "media, mediaConnectionFailed")
     }
 
     @Test("Only a sleeping console can be woken", arguments: [
@@ -49,6 +174,8 @@ struct XboxRemotePlayTests {
                 #expect(settings["osName"] as? String == "android")
                 let header = try #require(request.value(forHTTPHeaderField: "X-MS-Device-Info"))
                 #expect(header.contains("android"))
+                #expect(request.value(forHTTPHeaderField: "X-Gssv-Client") == "XboxComBrowser")
+                #expect(request.value(forHTTPHeaderField: "X-GSSV-Routing") == nil)
                 return StubbedHTTPResponse(json: #"{"sessionPath":"v5/sessions/home/abc"}"#)
             }
             if index == 1 {
@@ -56,7 +183,9 @@ struct XboxRemotePlayTests {
                     json: #"{"keepAlivePulseInSeconds":60,"serverDetails":{"ipV4Address":"","ipV4Port":0}}"#
                 )
             }
-            return StubbedHTTPResponse()
+            #expect(request.url?.lastPathComponent == "keepalive")
+            #expect(request.httpBody == Data("{}".utf8))
+            return StubbedHTTPResponse(statusCode: 202, json: "not json")
         }
         let api = try XboxCloudSessionAPI(access: makeAccess(), transport: transport)
 
@@ -71,6 +200,7 @@ struct XboxRemotePlayTests {
         let configuration = try await api.configuration(for: handle)
         _ = try await api.keepAlive(handle)
 
+        #expect(try await api.signalingContext(for: handle).isConsoleSession)
         #expect(configuration.requiresH264)
         #expect(configuration.keepAlivePulse == 30)
     }
@@ -111,17 +241,25 @@ struct XboxRemotePlayTests {
         #expect(indexes == [3, 2, 4])
     }
 
-    @Test("Console candidates tolerate string indexes and unusable lines")
+    @Test("Only console candidates are parsed leniently")
     func consoleCandidates() throws {
-        let candidate = try JSONDecoder().decode(
-            XboxCloudICECandidate.self,
-            from: Data(#"{"candidate":"a=candidate:1 1 UDP 1 192.0.2.1 9 typ host","sdpMLineIndex":"0"}"#.utf8)
-        )
-        #expect(candidate.sdpMLineIndex == 0)
-        #expect(candidate.rtcCandidateSDP != nil)
+        let data = Data(#"""
+        [{"candidate":"a=candidate:1 1 UDP 1 192.0.2.1 9 typ host","sdpMLineIndex":"0"},
+         {"candidate":"a=candidate:2 1 UDP 1 192.0.2.1 9 typ host tcptype active"},
+         {"candidate":"end-of-candidates"}]
+        """#.utf8)
+
+        let candidates = try XboxCloudICECandidate.consoleCandidates(from: data)
+
+        #expect(candidates.count == 2)
+        #expect(candidates.first?.sdpMLineIndex == 0)
+        #expect(candidates.last == .endOfCandidates)
+        // The cloud parser is unchanged.
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode([XboxCloudICECandidate].self, from: data)
+        }
         #expect(XboxCloudICECandidate(candidate: "a=candidate:2 1 UDP 1 192.0.2.1 9 typ host tcptype active")
-            .rtcCandidateSDP == nil)
-        #expect(XboxCloudICECandidate(candidate: "end-of-candidates").rtcCandidateSDP == nil)
+            .rtcCandidateSDP != nil)
     }
 
     @Test("Launch errors become actionable console failures")
@@ -142,5 +280,75 @@ struct XboxRemotePlayTests {
             systemUpdateGroups: [],
             msaTransferToken: { "fixture-transfer-secret" }
         )
+    }
+
+    private func makeAccount() -> XboxCloudAuthorizedAccount {
+        XboxCloudAuthorizedAccount(
+            authorizationIdentifier: "fixture-account",
+            displayName: nil,
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+    }
+
+    private func makeProvider(
+        configuration: XboxCloudOfferingServiceConfiguration,
+        regions: String
+    ) throws -> XboxCloudGSSessionProvider {
+        let login = #"{"gsToken":"fixture-gs-secret","durationInSeconds":7200,"offeringSettings":{"regions":[\#(regions)]}}"#
+        let transport = RecordingHTTPTransport { _, _ in StubbedHTTPResponse(json: login) }
+        return XboxCloudGSSessionProvider(
+            credentialProvider: SingleCredentialProvider(
+                credential: makeCredential(.cloudGaming)
+            ),
+            configuration: configuration,
+            transport: transport
+        )
+    }
+}
+
+private nonisolated func makeCredential(
+    _ relyingParty: XboxLiveRelyingParty
+) -> XboxXSTSCredential {
+    XboxXSTSCredential(
+        token: "fixture-xsts-secret",
+        userHash: "fixture-user-hash",
+        relyingParty: relyingParty,
+        expiresAt: Date().addingTimeInterval(3600),
+        gamertag: nil
+    )
+}
+
+private nonisolated struct SingleCredentialProvider: XboxXSTSCredentialProviding {
+    let credential: XboxXSTSCredential
+
+    func credential(
+        for _: XboxCloudAuthorizedAccount,
+        relyingParty: XboxLiveRelyingParty
+    ) async throws -> XboxXSTSCredential {
+        guard relyingParty == credential.relyingParty else {
+            throw XboxLiveAuthorizationError.credentialUnavailable(relyingParty)
+        }
+        return credential
+    }
+}
+
+private actor AttemptCounter {
+    private(set) var count = 0
+
+    func next() -> Int {
+        count += 1
+        return count
+    }
+}
+
+private nonisolated struct WakeFailingService: XboxRemotePlayServing {
+    let console: XboxConsole
+
+    func consoles(for _: XboxCloudAuthorizedAccount) async throws -> XboxConsoleList {
+        XboxConsoleList(consoles: [console])
+    }
+
+    func wake(consoleID _: String, account _: XboxCloudAuthorizedAccount) async throws {
+        throw XboxLiveAuthorizationError.credentialUnavailable(.xboxLive)
     }
 }

@@ -26,6 +26,9 @@ actor XboxLiveCredentialVault: XboxXSTSCredentialProviding, XboxLocalCredentialL
         let sequence: UInt64
         var credentials: [XboxLiveRelyingParty: XboxXSTSCredential]
         var pendingEnrichment: PendingEnrichment?
+        /// Kept so a failed Remote Play credential can be requested again.
+        var enrichmentRelyingParties: Set<XboxLiveRelyingParty> = []
+        var requestEnrichment: (@Sendable () async -> [XboxXSTSCredential])?
     }
 
     private let now: @Sendable () -> Date
@@ -98,23 +101,17 @@ actor XboxLiveCredentialVault: XboxXSTSCredentialProviding, XboxLocalCredentialL
         authorizations[normalizedIdentifier] = StoredAuthorization(
             sequence: nextSequence,
             credentials: credentialsByRelyingParty,
-            pendingEnrichment: nil
+            pendingEnrichment: nil,
+            enrichmentRelyingParties: enrichmentRelyingParties,
+            requestEnrichment: requestEnrichment
         )
 
         if let requestEnrichment {
-            let task = Task { @concurrent [weak self] in
-                let enrichedCredentials = await requestEnrichment()
-                guard !Task.isCancelled else { return }
-                await self?.completeEnrichment(
-                    identifier: normalizedIdentifier,
-                    sequence: sequence,
-                    relyingParties: enrichmentRelyingParties,
-                    credentials: enrichedCredentials
-                )
-            }
-            authorizations[normalizedIdentifier]?.pendingEnrichment = PendingEnrichment(
+            startEnrichment(
+                identifier: normalizedIdentifier,
+                sequence: sequence,
                 relyingParties: enrichmentRelyingParties,
-                task: task
+                request: requestEnrichment
             )
         }
         trimIfNeeded()
@@ -146,8 +143,23 @@ actor XboxLiveCredentialVault: XboxXSTSCredentialProviding, XboxLocalCredentialL
             return credential
         }
 
-        guard let pendingEnrichment = authorization.pendingEnrichment,
-              pendingEnrichment.relyingParties.contains(relyingParty)
+        // Remote Play's console status and Wake need `.xboxLive`. If its first
+        // request failed, ask once more per use, from the same sign-in.
+        if relyingParty == .xboxLive,
+           authorization.pendingEnrichment == nil,
+           authorization.enrichmentRelyingParties.contains(relyingParty),
+           let request = authorization.requestEnrichment
+        {
+            startEnrichment(
+                identifier: account.authorizationIdentifier,
+                sequence: authorization.sequence,
+                relyingParties: [relyingParty],
+                request: request
+            )
+        }
+        guard let pendingEnrichment = authorizations[account.authorizationIdentifier]?
+            .pendingEnrichment,
+            pendingEnrichment.relyingParties.contains(relyingParty)
         else {
             throw XboxLiveAuthorizationError.credentialUnavailable(relyingParty)
         }
@@ -181,6 +193,28 @@ actor XboxLiveCredentialVault: XboxXSTSCredentialProviding, XboxLocalCredentialL
             authorization.pendingEnrichment?.task.cancel()
         }
         authorizations.removeAll(keepingCapacity: false)
+    }
+
+    private func startEnrichment(
+        identifier: String,
+        sequence: UInt64,
+        relyingParties: Set<XboxLiveRelyingParty>,
+        request: @escaping @Sendable () async -> [XboxXSTSCredential]
+    ) {
+        let task = Task { @concurrent [weak self] in
+            let enrichedCredentials = await request()
+            guard !Task.isCancelled else { return }
+            await self?.completeEnrichment(
+                identifier: identifier,
+                sequence: sequence,
+                relyingParties: relyingParties,
+                credentials: enrichedCredentials
+            )
+        }
+        authorizations[identifier]?.pendingEnrichment = PendingEnrichment(
+            relyingParties: relyingParties,
+            task: task
+        )
     }
 
     private func completeEnrichment(

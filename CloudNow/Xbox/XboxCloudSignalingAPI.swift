@@ -12,13 +12,16 @@ nonisolated struct XboxCloudSignalingContext: Sendable, CustomStringConvertible 
     let gsToken: String
     let correlationVector: String
     let routingHeader: String
+    /// Console replies are parsed more leniently than cloud ones.
+    let isConsoleSession: Bool
 
     init(
         endpointBaseURL: URL,
         sessionPath: String,
         gsToken: String,
         correlationVector: String,
-        routingHeader: String = "AFD"
+        routingHeader: String = "AFD",
+        isConsoleSession: Bool = false
     ) throws {
         guard Self.isAllowedServiceURL(endpointBaseURL),
               Self.isSafeSessionPath(sessionPath),
@@ -35,6 +38,7 @@ nonisolated struct XboxCloudSignalingContext: Sendable, CustomStringConvertible 
         self.gsToken = gsToken
         self.correlationVector = correlationVector
         self.routingHeader = routingHeader
+        self.isConsoleSession = isConsoleSession
     }
 
     var description: String {
@@ -201,6 +205,45 @@ nonisolated struct XboxCloudICECandidate: Codable, Equatable, Sendable {
         Self(candidate: endOfCandidatesMarker)
     }
 
+    /// Native WebRTC has no browser-style empty-candidate API. A nil value means
+    /// the completed REST batch already supplied the end-of-candidates signal.
+    var rtcCandidateSDP: String? {
+        candidate == Self.endOfCandidatesMarker ? nil : candidate
+    }
+
+    /// A console's reply: the line index may be a string, the end marker may be
+    /// spelled differently, and UDP lines carrying a TCP type (which WebRTC
+    /// rejects) are dropped. Accepts objects or JSON strings, like the cloud.
+    static func consoleCandidates(from data: Data) throws -> [Self] {
+        let decoder = JSONDecoder()
+        let entries: [ConsoleICECandidate]
+        if let objects = try? decoder.decode([ConsoleICECandidate].self, from: data) {
+            entries = objects
+        } else {
+            entries = try decoder.decode([String].self, from: data).map {
+                try decoder.decode(ConsoleICECandidate.self, from: Data($0.utf8))
+            }
+        }
+        return entries.compactMap { entry -> Self? in
+            let lowercased = entry.candidate.lowercased()
+            if lowercased.hasSuffix("end-of-candidates") { return .endOfCandidates }
+            if lowercased.contains(" udp "), lowercased.contains("tcptype") { return nil }
+            return Self(
+                candidate: entry.candidate,
+                sdpMid: entry.sdpMid,
+                sdpMLineIndex: entry.sdpMLineIndex,
+                routingPreference: entry.routingPreference
+            )
+        }
+    }
+}
+
+private nonisolated struct ConsoleICECandidate: Decodable {
+    let candidate: String
+    let sdpMid: String?
+    let sdpMLineIndex: Int?
+    let routingPreference: String?
+
     private enum CodingKeys: String, CodingKey {
         case candidate
         case sdpMid
@@ -208,7 +251,6 @@ nonisolated struct XboxCloudICECandidate: Codable, Equatable, Sendable {
         case routingPreference
     }
 
-    /// Consoles may send the line index as a string.
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         candidate = try values.decode(String.self, forKey: .candidate)
@@ -226,16 +268,6 @@ nonisolated struct XboxCloudICECandidate: Codable, Equatable, Sendable {
         } else {
             sdpMLineIndex = try values.decodeIfPresent(Int.self, forKey: .sdpMLineIndex)
         }
-    }
-
-    /// Native WebRTC has no browser-style empty-candidate API. A nil value means
-    /// the completed REST batch already supplied the end-of-candidates signal.
-    var rtcCandidateSDP: String? {
-        let lowercased = candidate.lowercased()
-        if lowercased.hasSuffix("end-of-candidates") { return nil }
-        // Consoles can list UDP lines carrying a TCP type, which WebRTC rejects.
-        if lowercased.contains(" udp "), lowercased.contains("tcptype") { return nil }
-        return candidate
     }
 }
 
@@ -505,7 +537,7 @@ actor XboxCloudSignalingAPI {
             context: context,
             deadline: deadline
         )
-        return try decodeICECandidates(from: responseData)
+        return try decodeICECandidates(from: responseData, context: context)
     }
 
     private func postExchange(
@@ -542,7 +574,16 @@ actor XboxCloudSignalingAPI {
         }
     }
 
-    private func decodeICECandidates(from data: Data) throws -> [XboxCloudICECandidate] {
+    private func decodeICECandidates(
+        from data: Data,
+        context: XboxCloudSignalingContext
+    ) throws -> [XboxCloudICECandidate] {
+        if context.isConsoleSession {
+            guard let candidates = try? XboxCloudICECandidate.consoleCandidates(from: data) else {
+                throw XboxCloudSignalingError.invalidPayload
+            }
+            return try validatedICECandidates(candidates)
+        }
         if let candidates = try? JSONDecoder().decode(
             [XboxCloudICECandidate].self,
             from: data

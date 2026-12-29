@@ -750,8 +750,8 @@ actor XboxCloudSessionAPI {
             url: url,
             operation: .create,
             body: body,
-            includesDeviceInformation: true,
-            operatingSystemName: launch.consoleID == nil ? nil : launch.settings.osName
+            includesDeviceInformation: launch.consoleID == nil,
+            consoleOperatingSystemName: launch.consoleID == nil ? nil : launch.settings.osName
         )
         guard let response = try? JSONDecoder().decode(CreateSessionResponse.self, from: data),
               let normalizedPath = Self.normalizedSessionPath(response.sessionPath)
@@ -885,7 +885,8 @@ actor XboxCloudSessionAPI {
             sessionPath: handle.sessionPath,
             gsToken: access.gsToken,
             correlationVector: nextSignalingCorrelationVector(),
-            routingHeader: access.routingHeader
+            routingHeader: access.routingHeader,
+            isConsoleSession: record.isHome
         )
     }
 
@@ -985,8 +986,14 @@ actor XboxCloudSessionAPI {
             throw XboxCloudSessionAPIError.unknownSession
         }
         let url = try endpoint(baseURL: record.baseURL, sessionPath: handle.sessionPath, suffix: "keepalive")
-        let (data, _) = try await send(method: "POST", url: url, operation: .keepAlive)
-        if record.isHome, data.isEmpty {
+        let (data, _) = try await send(
+            method: "POST",
+            url: url,
+            operation: .keepAlive,
+            body: record.isHome ? Data("{}".utf8) : nil
+        )
+        // A console's reply carries nothing the client uses: any 2xx will do.
+        if record.isHome {
             return XboxCloudKeepAliveReceipt(response: .null)
         }
         guard let response = try? JSONDecoder().decode(XboxCloudJSONValue.self, from: data) else {
@@ -1148,7 +1155,7 @@ actor XboxCloudSessionAPI {
         operation: XboxCloudSessionAPIOperation,
         body: Data? = nil,
         includesDeviceInformation: Bool = false,
-        operatingSystemName: String? = nil,
+        consoleOperatingSystemName: String? = nil,
         timeoutInterval: TimeInterval = XboxCloudSessionAPI.requestTimeout
     ) async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
@@ -1172,9 +1179,13 @@ actor XboxCloudSessionAPI {
         }
         request.httpBody = body
         if includesDeviceInformation {
-            try request.setValue(
-                encodedDeviceInformation(operatingSystemName: operatingSystemName),
-                forHTTPHeaderField: "X-MS-Device-Info"
+            try request.setValue(encodedDeviceInformation(), forHTTPHeaderField: "X-MS-Device-Info")
+        }
+        if let consoleOperatingSystemName {
+            request.setValue(nil, forHTTPHeaderField: "X-GSSV-Routing")
+            try XboxRemotePlayHeaders.apply(
+                to: &request,
+                operatingSystemName: consoleOperatingSystemName
             )
         }
 
@@ -1228,7 +1239,7 @@ actor XboxCloudSessionAPI {
         }
     }
 
-    private func encodedDeviceInformation(operatingSystemName: String?) throws -> String {
+    private func encodedDeviceInformation() throws -> String {
         let info = access.deviceInformation.applying(access.compatibilityProfile)
         let payload = DeviceInformationHeader(
             appInfo: .init(
@@ -1260,7 +1271,7 @@ actor XboxCloudSessionAPI {
                     sdkType: info.sdkType
                 ),
                 os: .init(
-                    name: operatingSystemName ?? info.operatingSystemName,
+                    name: info.operatingSystemName,
                     ver: info.operatingSystemVersion,
                     platform: info.operatingSystemPlatform
                 )

@@ -560,6 +560,7 @@ nonisolated struct XboxCloudOfferingServiceConfiguration: Equatable, Sendable {
     let serviceBaseURL: URL
     /// Offering tried first at login.
     var primaryOfferingID = Self.defaultConsumerOfferingID
+    static let remotePlayOfferingID = "xhome"
     /// Remote Play has a single offering and never falls back to a cloud one.
     var fallsBackToEntitledOfferings = true
     let preferredOfferingIDs: [String]
@@ -621,7 +622,7 @@ nonisolated struct XboxCloudOfferingServiceConfiguration: Equatable, Sendable {
         profile: XboxCloudCompatibilityProfile = .bundledV1
     ) throws -> Self {
         var configuration = try microsoftProduction(profile: profile)
-        configuration.primaryOfferingID = "xhome"
+        configuration.primaryOfferingID = Self.remotePlayOfferingID
         configuration.fallsBackToEntitledOfferings = false
         return configuration
     }
@@ -944,6 +945,7 @@ nonisolated enum XboxCloudOfferingServiceError: Error, Equatable, Sendable, Loca
 }
 
 private nonisolated struct XboxCloudOfferingService: Sendable {
+    private static let fallbackRemotePlayMarket = "US"
     private static let maximumResponseSize = 524_288
     private static let maximumOfferingCount = 64
     private static let maximumRegionCount = 64
@@ -1103,13 +1105,16 @@ private nonisolated struct XboxCloudOfferingService: Sendable {
         _ data: Data,
         offeringID: String
     ) throws -> XboxCloudGSSession {
+        // The console login may omit the market and the region ranking fields.
+        let isRemotePlay = offeringID == XboxCloudOfferingServiceConfiguration.remotePlayOfferingID
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let gsToken = object["gsToken"] as? String,
               Self.isSafeCredential(gsToken),
               let duration = Self.timeInterval(from: object["durationInSeconds"]),
               duration > 0,
               duration <= Self.maximumDuration,
-              let market = Self.safeLabel(object["market"], maximumLength: 32),
+              let market = Self.safeLabel(object["market"], maximumLength: 32)
+              ?? (isRemotePlay ? Self.fallbackRemotePlayMarket : nil),
               let offeringSettings = object["offeringSettings"] as? [String: Any],
               let regionValues = offeringSettings["regions"] as? [Any],
               !regionValues.isEmpty,
@@ -1118,7 +1123,12 @@ private nonisolated struct XboxCloudOfferingService: Sendable {
             throw XboxCloudOfferingServiceError.invalidPayload(.login)
         }
 
-        let regions = try regionValues.map(parseRegion)
+        var regions = try regionValues.map {
+            try parseRegion($0, isRemotePlay: isRemotePlay)
+        }
+        if isRemotePlay {
+            regions = Self.choosingDefaultRegion(in: regions)
+        }
         let defaultRegions = regions.filter(\.isDefault)
         guard defaultRegions.count == 1,
               let defaultRegion = defaultRegions.first
@@ -1152,13 +1162,34 @@ private nonisolated struct XboxCloudOfferingService: Sendable {
         )
     }
 
-    private func parseRegion(_ value: Any) throws -> XboxCloudGSRegion {
+    /// Leaves exactly one default: the first region marked as such, otherwise
+    /// the best-ranked fallback, otherwise the first region listed.
+    private static func choosingDefaultRegion(
+        in regions: [XboxCloudGSRegion]
+    ) -> [XboxCloudGSRegion] {
+        let ranked = regions.indices
+            .filter { regions[$0].fallbackPriority >= 0 }
+            .min { regions[$0].fallbackPriority < regions[$1].fallbackPriority }
+        let chosen = regions.firstIndex(where: \.isDefault) ?? ranked ?? regions.startIndex
+        return regions.enumerated().map { index, region in
+            XboxCloudGSRegion(
+                name: region.name,
+                baseURL: region.baseURL,
+                isDefault: index == chosen,
+                fallbackPriority: region.fallbackPriority,
+                systemUpdateGroups: region.systemUpdateGroups
+            )
+        }
+    }
+
+    private func parseRegion(_ value: Any, isRemotePlay: Bool) throws -> XboxCloudGSRegion {
         guard let object = value as? [String: Any],
               let name = Self.safeLabel(object["name"], maximumLength: 128),
               let rawBaseURL = object["baseUri"] as? String,
               let baseURL = URL(string: rawBaseURL),
-              let isDefault = object["isDefault"] as? Bool,
-              let fallbackPriority = Self.integer(from: object["fallbackPriority"]),
+              let isDefault = object["isDefault"] as? Bool ?? (isRemotePlay ? false : nil),
+              let fallbackPriority = Self.integer(from: object["fallbackPriority"])
+              ?? (isRemotePlay ? -1 : nil),
               (-1 ... 10000).contains(fallbackPriority)
         else {
             throw XboxCloudOfferingServiceError.invalidPayload(.login)

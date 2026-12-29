@@ -80,7 +80,12 @@ It logs in to the `xhome` offering, lists consoles from
 `v6/servers/home`, allocates `v5/sessions/home/play` with the console as
 `serverId`, and reuses the cloud signaling, WebRTC, input, and rumble path.
 Console status and Wake use the console-management service and are optional:
-a failure there does not block the list. Console sessions offer H.264 only,
+a failure there does not block the list, and its reported remote-feature flags
+(field names unconfirmed) only add a hint. A failed wake asks before starting
+anyway. Failures show the step and the HTTP status or error code, never tokens,
+console identifiers, names or account data. The console list and session
+creation send Starfold's `X-Gssv-Client` and `X-MS-Device-Info` headers without
+`X-GSSV-Routing`. Console sessions offer H.264 only,
 default to 1080p (reported system `windows`; 720p uses `android`), add no STUN
 server of their own, and are ended rather than parked when the app leaves.
 

@@ -1428,9 +1428,6 @@ final nonisolated class XboxCloudInputWorker: @unchecked Sendable {
         }
     }
 
-    /// Keeps the controller path alive alongside the REST heartbeat without
-    /// manufacturing user input. V2 retransmits its newest unacknowledged
-    /// snapshot; legacy invalidates every attached slot for a real-state send.
     /// Presses and releases the Xbox button on the first attached controller.
     func tapGuideButton(generation expectedGeneration: UInt64) {
         queue.async { [weak self] in
@@ -1453,6 +1450,9 @@ final nonisolated class XboxCloudInputWorker: @unchecked Sendable {
         }
     }
 
+    /// Keeps the controller path alive alongside the REST heartbeat without
+    /// manufacturing user input. V2 retransmits its newest unacknowledged
+    /// snapshot; legacy invalidates every attached slot for a real-state send.
     func sendKeepAlive(generation expectedGeneration: UInt64) {
         queue.async { [weak self] in
             guard let self, generation == expectedGeneration else { return }

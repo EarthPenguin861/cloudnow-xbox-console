@@ -26,15 +26,17 @@ nonisolated struct XboxConsole: Identifiable, Equatable, Sendable, CustomStringC
     let name: String
     let type: String?
     var powerState: XboxConsolePowerState
-    /// `false` only when Xbox reports remote features as switched off.
+    /// `false` when the management list appears to report remote features as
+    /// off. The field names are unconfirmed, so this only adds a hint and never
+    /// blocks Play or Wake.
     var remoteFeaturesEnabled: Bool?
 
-    var canPlay: Bool {
-        remoteFeaturesEnabled != false && powerState != .off
+    var canWake: Bool {
+        powerState == .standby
     }
 
-    var canWake: Bool {
-        remoteFeaturesEnabled != false && powerState == .standby
+    var hintKey: String? {
+        remoteFeaturesEnabled == false ? "console_remote_features_off" : nil
     }
 
     /// Product name for the console type the service reports.
@@ -49,10 +51,9 @@ nonisolated struct XboxConsole: Identifiable, Equatable, Sendable, CustomStringC
         }
     }
 
-    /// Localization key describing why the console can or cannot be used.
+    /// Localization key for the reported power state.
     var statusKey: String {
-        if remoteFeaturesEnabled == false { return "console_remote_features_off" }
-        return switch powerState {
+        switch powerState {
         case .on: "console_on"
         case .standby: "console_asleep"
         case .off: "console_off"
@@ -83,8 +84,144 @@ nonisolated enum XboxRemotePlayError: Error, Equatable, Sendable, LocalizedError
     }
 }
 
+/// Which step of console play failed, for showing on screen. It holds only a
+/// step name, an HTTP status and an error code: never tokens, console
+/// identifiers, names or account data.
+nonisolated struct XboxConsoleDiagnostic: Equatable, Sendable {
+    let step: String
+    let httpStatus: Int?
+    let code: String?
+
+    init(step: String, httpStatus: Int? = nil, code: String? = nil) {
+        self.step = step
+        self.httpStatus = httpStatus
+        self.code = code.map {
+            String($0.filter { $0.isLetter || $0.isNumber || "-._".contains($0) }.prefix(64))
+        }
+    }
+
+    /// Errors that name their own operation override `fallbackStep`.
+    init(_ error: Error, fallbackStep: String) {
+        var step = fallbackStep
+        var status: Int?
+        var code: String?
+        switch error {
+        case let error as XboxCloudOfferingServiceError:
+            step = "xhome sign-in"
+            if case let .httpFailure(_, statusCode, serviceCode) = error {
+                status = statusCode
+                code = serviceCode
+            }
+        case let error as XboxCloudSessionAPIError:
+            switch error {
+            case let .httpFailure(operation, statusCode, serviceCode):
+                step = "session \(operation.rawValue)"
+                status = statusCode
+                code = serviceCode
+            case let .invalidPayload(operation), let .invalidResponse(operation),
+                 let .responseTooLarge(operation), let .transportFailure(operation):
+                step = "session \(operation.rawValue)"
+            case let .sessionFailed(serviceCode):
+                step = "session state"
+                code = serviceCode
+            case .pollingTimedOut:
+                step = "session state"
+            case .transferTokenUnavailable:
+                step = "session connect"
+            default:
+                break
+            }
+        case let error as XboxCloudSignalingError:
+            step = "signaling"
+            if case let .httpFailure(statusCode) = error {
+                status = statusCode
+            }
+        case is XboxCloudWebRTCTransportError, is XboxCloudStreamLifecycleError:
+            step = "media"
+        case let XboxRemotePlayError.httpFailure(statusCode):
+            status = statusCode
+        case let XboxRemotePlayError.wakeRejected(rejection):
+            code = rejection
+        default:
+            break
+        }
+        self.init(step: step, httpStatus: status, code: code ?? Self.name(of: error))
+    }
+
+    var text: String {
+        [step, httpStatus.map { "HTTP \($0)" }, code]
+            .compactMap(\.self)
+            .joined(separator: ", ")
+    }
+
+    /// The enum case without its associated values, which can hold messages.
+    private static func name(of error: Error) -> String {
+        let mirror = Mirror(reflecting: error)
+        guard mirror.displayStyle == .enum else {
+            let error = error as NSError
+            return "\(error.domain).\(error.code)"
+        }
+        return mirror.children.first?.label ?? String(describing: error)
+    }
+}
+
+nonisolated struct XboxConsoleList: Equatable, Sendable {
+    let consoles: [XboxConsole]
+    /// Set when the optional power-status lookup failed.
+    var statusProblem: XboxConsoleDiagnostic?
+}
+
+/// Headers Starfold sends on the home console list and home session create.
+nonisolated enum XboxRemotePlayHeaders {
+    static func apply(to request: inout URLRequest, operatingSystemName: String) throws {
+        request.setValue("XboxComBrowser", forHTTPHeaderField: "X-Gssv-Client")
+        try request.setValue(
+            deviceInformation(operatingSystemName: operatingSystemName),
+            forHTTPHeaderField: "X-MS-Device-Info"
+        )
+    }
+
+    private static func deviceInformation(operatingSystemName: String) throws -> String {
+        let information: [String: Any] = [
+            "appInfo": [
+                "env": [
+                    "clientAppId": "www.xbox.com",
+                    "clientAppType": "browser",
+                    "clientAppVersion": "29.9.35",
+                    "clientSdkVersion": "10.6.8",
+                    "httpEnvironment": "prod",
+                    "sdkInstallId": "",
+                ],
+            ],
+            "dev": [
+                "hw": [
+                    "make": "Microsoft",
+                    "model": "unknown",
+                    "platformType": "desktop",
+                    "sdktype": "web",
+                ],
+                "os": [
+                    "name": operatingSystemName,
+                    "ver": "22631.2715",
+                    "platform": "desktop",
+                ],
+                "displayInfo": [
+                    "dimensions": ["widthInPixels": 4096, "heightInPixels": 2160],
+                    "pixelDensity": ["dpiX": 1, "dpiY": 1],
+                ],
+                "browser": ["browserName": "edge", "browserVersion": "140.0.3485.66"],
+            ],
+        ]
+        let data = try JSONSerialization.data(
+            withJSONObject: information,
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        )
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
 nonisolated protocol XboxRemotePlayServing: Sendable {
-    func consoles(for account: XboxCloudAuthorizedAccount) async throws -> [XboxConsole]
+    func consoles(for account: XboxCloudAuthorizedAccount) async throws -> XboxConsoleList
     func wake(consoleID: String, account: XboxCloudAuthorizedAccount) async throws
 }
 
@@ -99,18 +236,22 @@ nonisolated struct XboxRemotePlayService: XboxRemotePlayServing {
 
     /// The `xhome` list is authoritative. The console-management list only adds
     /// power and remote-feature status, so its failure is not an error.
-    func consoles(for account: XboxCloudAuthorizedAccount) async throws -> [XboxConsole] {
+    func consoles(for account: XboxCloudAuthorizedAccount) async throws -> XboxConsoleList {
         let streamable = try await homeConsoles(for: account)
-        let registered: [XboxConsole]
+        var registered: [XboxConsole] = []
+        var statusProblem: XboxConsoleDiagnostic?
         do {
             registered = try await registeredConsoles(for: account)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            registered = []
+            statusProblem = XboxConsoleDiagnostic(error, fallbackStep: "console status")
         }
         try Task.checkCancellation()
-        return Self.merged(streamable: streamable, registered: registered)
+        return XboxConsoleList(
+            consoles: Self.merged(streamable: streamable, registered: registered),
+            statusProblem: statusProblem
+        )
     }
 
     func wake(consoleID: String, account: XboxCloudAuthorizedAccount) async throws {
@@ -271,7 +412,7 @@ nonisolated struct XboxRemotePlayService: XboxRemotePlayServing {
         request.timeoutInterval = Self.requestTimeout
         request.setValue("Bearer \(session.gsToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue(session.routingHeader, forHTTPHeaderField: "X-GSSV-Routing")
+        try XboxRemotePlayHeaders.apply(to: &request, operatingSystemName: "windows")
         return try await Self.decodeHomeConsoles(perform(request))
     }
 
@@ -366,18 +507,6 @@ nonisolated enum XboxConsoleFailure: Equatable, Sendable {
         case .unreachable: "console_unreachable"
         case .connection: "console_connection_failed"
         case .service: "cloud_service_unavailable"
-        }
-    }
-
-    /// Service code shown next to the message so a failure can be looked up.
-    var detail: String? {
-        switch self {
-        case let .unreachable(code):
-            code
-        case .connection:
-            nil
-        case let .service(statusCode, code):
-            [code, "HTTP \(statusCode)"].compactMap(\.self).joined(separator: ", ")
         }
     }
 }

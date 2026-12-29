@@ -165,6 +165,8 @@ final class XboxCloudStreamController {
     private(set) var menuPressCount = 0
     /// Set when a console launch or stream fails, for a readable message.
     private(set) var consoleFailure: XboxConsoleFailure?
+    /// The failed step and its status or code, for the first console tests.
+    private(set) var consoleDiagnostic: XboxConsoleDiagnostic?
     private(set) var microphoneEnabledForConnection = false
     private(set) var diagnosticsEnabled = false
     private(set) var rtcEventLogActive = false
@@ -378,6 +380,7 @@ final class XboxCloudStreamController {
         onSessionCreated: (@MainActor @Sendable (String) throws -> Void)? = nil
     ) async throws {
         consoleFailure = nil
+        consoleDiagnostic = nil
         if case .console = target {
             activeTargetIsConsole = true
         } else {
@@ -764,6 +767,7 @@ final class XboxCloudStreamController {
             let safeError = Self.sanitizedControllerError(error)
             if case .console = target {
                 consoleFailure = XboxConsoleFailure.classify(error)
+                consoleDiagnostic = XboxConsoleDiagnostic(error, fallbackStep: "stream start")
             }
             let operation = detachActiveResources()
             if let operation {
@@ -842,7 +846,8 @@ final class XboxCloudStreamController {
                     guard consecutiveFailures >= maximumFailures else { continue }
                     await self?.backgroundFailure(
                         .keepAliveFailed,
-                        generation: operationGeneration
+                        generation: operationGeneration,
+                        underlying: error
                     )
                     return
                 }
@@ -1266,7 +1271,8 @@ final class XboxCloudStreamController {
 
     private func backgroundFailure(
         _ error: XboxCloudStreamControllerError,
-        generation operationGeneration: UInt64
+        generation operationGeneration: UInt64,
+        underlying: Error? = nil
     ) async {
         guard generation == operationGeneration else { return }
         generation &+= 1
@@ -1277,7 +1283,11 @@ final class XboxCloudStreamController {
         }
         guard generation == failureGeneration else { return }
         if activeTargetIsConsole {
-            consoleFailure = .connection
+            consoleFailure = underlying.flatMap(XboxConsoleFailure.classify) ?? .connection
+            consoleDiagnostic = XboxConsoleDiagnostic(
+                underlying ?? error,
+                fallbackStep: underlying == nil ? "media" : "keepalive"
+            )
         }
         state = .failed(message: error.localizedDescription)
     }

@@ -2,6 +2,8 @@ import Foundation
 
 enum L10nES {
     static let strings: [String: String] = [
+        "console_wake_sign_in": "No se pudo activar la consola. Vuelve a iniciar sesión en Ajustes para usar Activar. Una consola ya encendida se puede jugar igualmente.",
+        "try_anyway": "Intentar de todos modos",
         "my_consoles": "Mis consolas",
         "my_consoles_note": "Juega en tu propia Xbox a través de la red. No se necesita suscripción. Activa las funciones remotas en la consola y usa el modo de suspensión para poder encenderla.",
         "searching_for_consoles": "Buscando tus consolas...",
@@ -12,7 +14,7 @@ enum L10nES {
         "console_asleep": "En suspensión",
         "console_off": "Apagada. Enciéndela o elige el modo de suspensión.",
         "console_status_unknown": "Estado desconocido",
-        "console_remote_features_off": "Las funciones remotas están desactivadas. Actívalas en los ajustes de la consola.",
+        "console_remote_features_off": "Puede que las funciones remotas estén desactivadas. Revisa los ajustes de la consola.",
         "console_unreachable": "La consola no respondió. Comprueba que esté encendida o en suspensión y que las funciones remotas estén activadas.",
         "console_connection_failed": "Falló la conexión de vídeo con la consola. Comprueba que ambos dispositivos estén en la misma red.",
         "consoles_sign_in_again": "La autorización de Xbox caducó. Vuelve a iniciar sesión en Ajustes.",

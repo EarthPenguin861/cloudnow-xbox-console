@@ -15,7 +15,17 @@ final class XboxConsolesViewModel {
     private(set) var phase: Phase = .loading
     private(set) var consoles: [XboxConsole] = []
     private(set) var wakingConsoleID: String?
-    private(set) var wakeFailed = false
+    /// Localization key of the last wake failure.
+    private(set) var wakeFailureKey: String?
+    private(set) var listDiagnostic: XboxConsoleDiagnostic?
+    private(set) var statusDiagnostic: XboxConsoleDiagnostic?
+    private(set) var wakeDiagnostic: XboxConsoleDiagnostic?
+
+    enum WakeOutcome: Equatable {
+        case awake
+        case failed
+        case cancelled
+    }
 
     @ObservationIgnored private let service: any XboxRemotePlayServing
     @ObservationIgnored private let account: XboxCloudAuthorizedAccount
@@ -43,22 +53,28 @@ final class XboxConsolesViewModel {
         do {
             let loaded = try await service.consoles(for: account)
             guard generation == refreshGeneration else { return }
-            consoles = loaded
+            consoles = loaded.consoles
+            listDiagnostic = nil
+            statusDiagnostic = loaded.statusProblem
             phase = .loaded
         } catch is CancellationError {
             return
         } catch {
             guard generation == refreshGeneration else { return }
             consoles = []
+            statusDiagnostic = nil
+            listDiagnostic = XboxConsoleDiagnostic(error, fallbackStep: "console list")
             phase = .failed(messageKey: Self.messageKey(for: error))
         }
     }
 
     /// Sends Wake and watches the list until the console reports that it is on.
-    func wake(_ console: XboxConsole, attempts: Int = 10) async {
-        guard wakingConsoleID == nil else { return }
+    @discardableResult
+    func wake(_ console: XboxConsole, attempts: Int = 10) async -> WakeOutcome {
+        guard wakingConsoleID == nil else { return .cancelled }
         wakingConsoleID = console.id
-        wakeFailed = false
+        wakeFailureKey = nil
+        wakeDiagnostic = nil
         defer { wakingConsoleID = nil }
         do {
             try await service.wake(consoleID: console.id, account: account)
@@ -66,14 +82,22 @@ final class XboxConsolesViewModel {
                 try await sleep(3)
                 await refresh()
                 if consoles.first(where: { $0.id == console.id })?.powerState == .on {
-                    return
+                    return .awake
                 }
             }
-            wakeFailed = true
+            wakeFailureKey = "wake_console_failed"
+            wakeDiagnostic = statusDiagnostic
+                ?? XboxConsoleDiagnostic(step: "wake", code: "notConfirmed")
+            return .failed
         } catch is CancellationError {
-            return
+            return .cancelled
         } catch {
-            wakeFailed = true
+            // Without this credential only Wake and status are unavailable.
+            wakeFailureKey = error is XboxLiveAuthorizationError
+                ? "console_wake_sign_in"
+                : "wake_console_failed"
+            wakeDiagnostic = XboxConsoleDiagnostic(error, fallbackStep: "wake")
+            return .failed
         }
     }
 
@@ -97,6 +121,8 @@ struct XboxConsolesView: View {
     @State private var viewModel: XboxConsolesViewModel
     @State private var streamController: XboxCloudStreamController?
     @State private var request: Request?
+    /// A launch held back because its wake failed.
+    @State private var unwokenLaunch: Request?
     private let remotePlay: XboxRemotePlayEnvironment
     private let account: XboxCloudAuthorizedAccount
     private let controllerNavigation: UIControllerNavigationCoordinator
@@ -158,6 +184,21 @@ struct XboxConsolesView: View {
         .task {
             await viewModel.refresh()
         }
+        .alert(
+            L10n.text("wake_console"),
+            isPresented: Binding(
+                get: { unwokenLaunch != nil },
+                set: { if !$0 { unwokenLaunch = nil } }
+            ),
+            presenting: unwokenLaunch
+        ) { launch in
+            Button(L10n.text("try_anyway")) {
+                request = launch
+            }
+            Button(L10n.text("cancel"), role: .cancel) {}
+        } message: { _ in
+            Text(wakeFailureText)
+        }
         .fullScreenCover(item: $request) { request in
             XboxCloudPlayerView(
                 title: request.console.name,
@@ -197,25 +238,29 @@ struct XboxConsolesView: View {
         case let .failed(messageKey):
             Section {
                 Label(L10n.text(messageKey), systemImage: "exclamationmark.triangle")
+                diagnosticText(viewModel.listDiagnostic)
             }
         case .loaded where viewModel.consoles.isEmpty:
             Section(L10n.text("no_console_found")) {
                 Text(L10n.text("no_console_found_help"))
                     .foregroundStyle(.secondary)
+                diagnosticText(viewModel.statusDiagnostic)
             }
         case .loaded:
             ForEach(viewModel.consoles) { console in
                 Section(console.name) {
                     LabeledContent(console.modelName, value: L10n.text(console.statusKey))
+                    if let hintKey = console.hintKey {
+                        Text(L10n.text(hintKey))
+                            .foregroundStyle(.secondary)
+                    }
 
                     Button {
                         play(console)
                     } label: {
                         Label(L10n.text("play"), systemImage: "play.fill")
                     }
-                    .disabled(
-                        !console.canPlay || !hasController || viewModel.wakingConsoleID != nil
-                    )
+                    .disabled(!hasController || viewModel.wakingConsoleID != nil)
                     .accessibilityIdentifier("xbox-consoles.play")
 
                     if console.canWake {
@@ -236,16 +281,33 @@ struct XboxConsolesView: View {
                     }
                 }
             }
-            if !hasController || viewModel.wakeFailed {
+            if !hasController || viewModel.wakeFailureKey != nil
+                || viewModel.statusDiagnostic != nil
+            {
                 Section {
                     if !hasController {
                         Text(L10n.text("connect_controller_to_play"))
                     }
-                    if viewModel.wakeFailed {
-                        Text(L10n.text("wake_console_failed"))
+                    if viewModel.wakeFailureKey != nil {
+                        Text(wakeFailureText)
                     }
+                    diagnosticText(viewModel.statusDiagnostic)
                 }
             }
+        }
+    }
+
+    private var wakeFailureText: String {
+        let message = L10n.text(viewModel.wakeFailureKey ?? "wake_console_failed")
+        guard let diagnostic = viewModel.wakeDiagnostic else { return message }
+        return "\(message) (\(diagnostic.text))"
+    }
+
+    @ViewBuilder private func diagnosticText(_ diagnostic: XboxConsoleDiagnostic?) -> some View {
+        if let diagnostic {
+            Text(verbatim: diagnostic.text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -265,8 +327,11 @@ struct XboxConsolesView: View {
             return
         }
         Task {
-            await viewModel.wake(console)
-            request = launch
+            switch await viewModel.wake(console) {
+            case .awake: request = launch
+            case .failed: unwokenLaunch = launch
+            case .cancelled: break
+            }
         }
     }
 }
